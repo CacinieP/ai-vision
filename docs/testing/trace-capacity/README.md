@@ -22,12 +22,18 @@ After the first machine was retired, the rebuild matched **10,738 historical fie
 |---|---|---|
 | Prepare deletion of A while reading B under the same Agent | With the 156.02 MiB target, B succeeded on 0/2 layouts before and 2/2 after narrowing the gate, both during preparation and after commit pending cleanup. A remained blocked on 26/26 prepared reads. | Include absent IDs, cancellation, publication races and linked evidence in the gate tests. |
 | Admit a diagnosis request for B while A is fenced | B alone moved from 409 to 200. A alone, A+B and an unknown selection still returned 409. | Keep atomic selections explicit when the caller requires complete evidence. |
-| Replay A+B around a replacement of B | For the bounded writer, B revisions changed from `1,1,2,3,3` to `1,1,2,2,2` with receipt protection. The newer value survived. | Check values and revisions in addition to row counts. Require protection for every partial-commit path. |
+| Replay A+B around a replacement of B in the mutable prototype | For the bounded writer, B revisions changed from `1,1,2,3,3` to `1,1,2,2,2` with receipt protection. The newer value survived. | This checks legacy replay protection. Under immutable ingestion the replacement itself would conflict. |
 | Release workers while retries sleep | Across two 60 s pressure windows, on-time ordinary ACKs rose from 0/2,400 to 2,400/2,400. P99 fell from 63,106.964 to 310.067 ms. Quiet-window P99 rose from 62.992 to 719.996 ms. | Measure the quiet control as well as recovery. |
-| Pack receipts for 65,520 versions | Rows fell from 65,520 to 1,141. Compacted MAJOR bytes fell from 2,387,231 to 2,093,060. Visible SSTable bytes **including retained versions rose** from 5,187,766 to 8,103,725. | Count the overlap through multiple merge cycles. Physical savings and billed cost remain unknown. |
+| Pack receipts for 65,520 synthetic versions | Rows fell from 65,520 to 1,141. Compacted MAJOR bytes fell from 2,387,231 to 2,093,060. Visible SSTable bytes **including retained versions rose** from 5,187,766 to 8,103,725. | Count the overlap through multiple merge cycles. Physical savings and billed cost remain unknown. |
 | Batch writes and projection coordination | Across successive 120 s arms, ordinary lock timeouts fell from 14 to 8 with adaptations of [SigNoz #40](https://github.com/ob-labs/signoz/pull/40), then to 0 with paired raw/fact inserts and batched coordination. Ordinary 429 counts were 1,871, 1,363 and 593 out of 2,400. | Batching alone left ordinary work exposed to contention. |
 
 The later receiver trial moved maintenance validation to the end of the transaction, used a generation check under lock, separated large work and ran SQL close to the database. Two cross-host candidate windows each confirmed 2,399/2,400 ordinary requests by cutoff with zero ordinary 429s, but P99 rose against each control. This motivated measuring the time before dispatch separately.
+
+### What the receipt experiment establishes
+
+The [storage experiment](https://github.com/antgroup/ai-vision/blob/4b74897eb06435a028549e93357e4aa714374b46/docs/testing/trace-receipts-and-retry-oceanseek-20261228.md#L33-L46) generated three synthetic name changes for each of 16,380 original Spans. Both layouts retained all 65,520 fingerprints. Packing changed how many rows held those fingerprints. Neither layout preserved the original content of an overwritten Span.
+
+Under the [proposed immutable rule](../../rfcs/trace-capacity-feedback.md#preserve-the-first-accepted-span), delivering each original first and each change in a later request would yield 16,380 accepted Spans and 49,140 conflicts. A retained Span could supply the comparison directly or carry a single fingerprint. This is an expected outcome, **not a measured storage saving**. Compare the two ledgers with this simpler design under equal load and recovery conditions before changing a deployment.
 
 ## Sender comparison on the rebuild
 
