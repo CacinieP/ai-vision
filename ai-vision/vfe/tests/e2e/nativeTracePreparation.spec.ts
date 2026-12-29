@@ -1812,6 +1812,7 @@ async function pendingList(
     capacity = false,
     empty = false as boolean | "page",
     blockSecond = false,
+    pauseClock = false,
     replies = [] as number[],
   } = {}
 ) {
@@ -1860,11 +1861,22 @@ async function pendingList(
     })
     return route.fulfill({ json: { code: 0, data: result } })
   })
+  if (pauseClock) await page.clock.pauseAt(new Date(Date.now() + 60_000))
   await page.goto(fixture.url)
   const updating = page.getByRole("status").filter({
     hasText: fixture.label("traceSearch.pendingSummaries"),
   })
-  await expect(updating).toBeVisible()
+  if (pauseClock) {
+    // Flush query notifications without counting CI render time as polling time.
+    await expect
+      .poll(async () => {
+        await page.clock.runFor(1)
+        return updating.isVisible()
+      })
+      .toBe(true)
+  } else {
+    await expect(updating).toBeVisible()
+  }
   return { ...fixture, hold, updating }
 }
 
@@ -1994,16 +2006,36 @@ test("an empty page with confirmed matches elsewhere retains its normal search a
     empty: "page",
     search: true,
     blockSecond: true,
+    pauseClock: true,
     replies: [0],
   })
   await expect(
     page.getByText(label("traceSearch.awaitingSummaries"))
   ).toHaveCount(0)
   await expect(page.getByText(label("traceSearch.editKeyword"))).toBeVisible()
+  // The route callback can arrive after the next clock advance. Capture the
+  // first poll at dispatch so a 500 ms poll cannot look like a 750 ms poll.
+  const poll = await page.evaluateHandle(() => {
+    const start = performance.now()
+    const original = window.fetch
+    const timing = { elapsed: 0 }
+    window.fetch = (input, init) => {
+      const url = input instanceof Request ? input.url : String(input)
+      if (url.endsWith("/signoz/traces/list")) {
+        timing.elapsed = performance.now() - start
+        window.fetch = original
+      }
+      return original(input, init)
+    }
+    return timing
+  })
   await page.clock.fastForward(500)
   expect(requests).toHaveLength(1)
-  hold.resolve()
   await page.clock.fastForward(250)
+  await expect.poll(() => requests.length).toBe(2)
+  hold.resolve()
+  expect(await poll.jsonValue()).toEqual({ elapsed: 750 })
+  await page.clock.resume()
   await expect(rows.first()).toContainText("fixture batch 2")
 })
 
