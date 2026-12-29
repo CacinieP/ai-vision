@@ -341,6 +341,7 @@ for (const [scenario, target] of quickScenarios) {
     await expect(page).toHaveURL(
       (url) =>
         url.pathname === "/trace" &&
+        url.searchParams.get("source_system") === "native" &&
         url.searchParams.get("spaceId") === guideSpace &&
         url.searchParams.get("agent_uuid") === guideAgent &&
         url.searchParams.get("range") === "24h" &&

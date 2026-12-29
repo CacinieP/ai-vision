@@ -35,7 +35,8 @@ export function shouldSyncAgentUrl(pathname: string): boolean {
     pathname === "/labs/memory" ||
     pathname === "/badcase" ||
     pathname === "/diagnosers" ||
-    pathname === "/diagnose-jobs"
+    pathname === "/diagnose-jobs" ||
+    /^\/insights\/topics\/?$/i.test(pathname)
   )
 }
 

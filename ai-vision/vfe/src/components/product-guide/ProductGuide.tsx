@@ -576,7 +576,7 @@ function GuideSession({
           if (storageKey === key) update(paused)
         }
       }
-      params.set("source_system", "signoz")
+      params.set("source_system", "native")
       params.set("demo_scene", `${scenario}-${Date.now()}`)
       if (scenario === "session") {
         params.set("view", "session")
