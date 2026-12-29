@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from django.core.management import call_command
-from django.test import TestCase, override_settings
+from django.test import TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
 from apps.core.models import AgentTypeConfig, Insight, InsightRun, Space
@@ -78,7 +78,10 @@ def trial_response(direction, samples, incremental):
     AGENTLENS_BASE_URL="https://lens.invalid",
     AGENTLENS_TOKEN="fixture",
 )
-class InsightScenarioTests(TestCase):
+class InsightScenarioTests(TransactionTestCase):
+    # run_insights closes old connections on entry and exit. Let setup writes
+    # commit so the worker and subsequent API requests can reconnect.
+
     def setUp(self):
         user = create_local_user("sales")
         space = Space.objects.create(name="Sales", type=1, creator=user)
