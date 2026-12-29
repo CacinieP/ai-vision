@@ -68,9 +68,9 @@ class InsightDecisionTests(TestCase):
             self.assertEqual(load_decisions(self.job, [None, ""]), {})
             verify_decisions(self.job, [legacy])
 
-    def test_pre_comparison_success_does_not_skip_a_new_assessment(self):
+    def test_previous_visibility_rules_do_not_skip_a_new_assessment(self):
         previous = salted_hmac(
-            "aivision.insight.decision.v6",
+            "aivision.insight.decision.v7",
             json.dumps(
                 [
                     self.job.space_id,

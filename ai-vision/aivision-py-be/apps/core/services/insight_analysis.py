@@ -13,6 +13,7 @@ import requests
 from django.conf import settings
 
 from .diagnosis_trial_timeout import llm_trial_forward_timeout
+from .insight_content import REDACTION, redacted_only, visible_text
 from .insight_execution import observe
 
 EXCERPT_LENGTH = 240
@@ -132,8 +133,8 @@ how to reuse and test the practice or what to verify before reusing it.
 _DISCOVER = """Define a few reusable labels. Use at most 10 distinct topics and
 30 subtopics overall. In evidence.labels, define one subtopic per entry.
 Give each a distinct positive integer label. Related labels can share a topic.
-Propose labels for target rows only. Use [] if there are no targets.
-For each target, choose the integer label of one defined subtopic.
+Every input is a target. Return exactly two fields in evidence: labels
+and rows. Use each label ID consistently and only after defining it.
 """
 _ASSIGN = """Use the supplied fixed integer labels. For each target choose the
 best matching label or 0 for unmatched. Never change labels or invent new ones.
@@ -188,16 +189,27 @@ def _excerpt(index, sample):
     for key in ("input", "output"):
         text = sample.get(key) or ""
         truncated |= len(text) > EXCERPT_LENGTH
-        item[key] = _mask(text)[:EXCERPT_LENGTH]
+        body = visible_text(text, user_input=key == "input")
+        item[key] = (
+            _mask(body)[:EXCERPT_LENGTH] if body else ("[redacted]" if text else "")
+        )
     item["truncated"] = truncated
     return item
 
 
 def _comparable(sample):
-    return not sample.get("truncated") and all(
-        s and s.strip() and len(s) <= EXCERPT_LENGTH and "[redacted]" not in _mask(s)
-        for s in (sample.get("input"), sample.get("output"))
-    )
+    if sample.get("truncated"):
+        return False
+    for key in ("input", "output"):
+        text = sample.get(key) or ""
+        if not text.strip() or len(text) > EXCERPT_LENGTH:
+            return False
+        # Discard comparisons whenever masking or extracting a body would
+        # erase a distinction between two requests or replies.
+        body = visible_text(text, user_input=key == "input")
+        if _mask(body) != text.strip() or REDACTION.search(body):
+            return False
+    return True
 
 
 def contrasts(samples):
@@ -295,7 +307,8 @@ def _assign(topics, assignments, count, *, targets):
 
 def has_result(span):
     """A generic root, a duration or a redaction alone cannot support a finding."""
-    return bool(span.get("output", "").replace("[redacted]", "").strip()) or (
+    text = span.get("output", "").strip()
+    return (bool(text) and not redacted_only(text)) or (
         span.get("status") == "ERROR" and span.get("operation") != "invoke_agent"
     )
 
@@ -344,7 +357,7 @@ def _row_contract(batch):
             ]
         }
     else:
-        example = {"rows": [[0, 1], [1, 1]]}
+        example = {}
         if "categories" not in batch:
             label = {
                 "label": 1,
@@ -355,6 +368,7 @@ def _row_contract(batch):
             if batch["direction"] != "usage":
                 label["action"] = "next check"
             example["labels"] = [label]
+        example["rows"] = [[i, 1] for i in range(min(2, len(batch["samples"])))]
     metric = {
         "name": _METRIC,
         "verdict": "good",
@@ -371,7 +385,7 @@ def _row_contract(batch):
         field = "rows" if "direction" in batch else "assessments"
         contract += (
             f"\nExactly {count} rows in evidence.{field}, one per input index from 0 "
-            f"through {count-1}."
+            f"through {count - 1}."
         )
         if field == "assessments":
             return contract + (
@@ -389,17 +403,20 @@ def _row_contract(batch):
                 f"or repeat an index. Stop after index {count - 1}. "
                 "Close the array and finish the JSON object."
             )
-        contract += " Output all rows, including duplicates and non-targets."
+        contract += (
+            " Use one ordered array of [index, label] integer pairs. "
+            "Identical inputs still need separate indices. Never repeat an index. "
+            f"Stop after index {count - 1}."
+        )
         if "categories" not in batch:
             contract += (
-                "\nUse a small dictionary of reusable labels (usually 2 to 6). "
-                "Never define a label per input. Reuse the same label ID for "
-                "similar rows. No duplicate topic/subtopic pairs."
+                "\nDefine the labels first. Use a small dictionary (usually 2 to 6). "
+                "Reuse IDs for similar rows. No duplicate topic/subtopic pairs. "
+                "Each row must reference one of these positive IDs. Never use 0."
             )
             if batch["direction"] != "usage":
                 contract += (
-                    " First enumerate 1 to 6 reusable labels in labels, then "
-                    "use only these IDs in rows. Use the SAME topic for related "
+                    " Use the SAME topic for related "
                     "subtopics. Different IDs MUST have different subtopic names. "
                     "Each label MUST contain label, topic, description, "
                     "subtopic and action. The action is a non-empty concrete "
@@ -501,9 +518,15 @@ def assess_tasks(
                 raise InsightAnalysisError()
             rows = _rows(evidence, "assessments", len(samples), 5)
             results = []
-            for _, delivery, expected, observed, defect in rows:
+            for index, delivery, expected, observed, defect in rows:
                 try:
-                    results.append(_assessment(delivery, expected, observed, defect))
+                    judgment = _assessment(delivery, expected, observed, defect)
+                    if any(
+                        redacted_only(excerpts[index][k]) for k in ("input", "output")
+                    ):
+                        # No verdict or invented explanation from a placeholder.
+                        judgment = {"outcome": "unknown", "reason": ""}
+                    results.append(judgment)
                 except InsightAnalysisError:
                     if not defer_invalid:
                         raise

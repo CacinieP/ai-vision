@@ -430,6 +430,70 @@ class InsightTests(TestCase):
         self.assertEqual(len(report["traces"]), 90)
         self.assertEqual(report["summary"], "")
 
+    def fail_discovery(self):
+        self.assessed = []
+
+        def judge(*, samples, **kwargs):
+            self.assessed.extend(s["trace_id"] for s in samples)
+            return [{"outcome": "problem", "reason": "Not delivered"} for _ in samples]
+
+        self.enterContext(patch.object(insights, "assess_tasks", side_effect=judge))
+        self.source.return_value = ([row(1), row(2)], 2)
+        self.create(direction="negative")
+        self.model.side_effect = InsightAnalysisError()
+        self.assertTrue(insights.run_next())
+        self.assertEqual(self.result()["state"], "failed")
+        self.assertEqual(self.assessed, [row(1)["trace_id"], row(2)["trace_id"]])
+        self.assessed.clear()
+        self.model.side_effect = classification
+
+    def test_retry_rechecks_only_new_and_changed_source_snapshots(self):
+        self.fail_discovery()
+        self.source.return_value = ([row(2, "updated"), row(1), row(3)], 3)
+        self.action("retry")
+        self.assertTrue(insights.run_next())
+        self.assertEqual(self.assessed, [row(2)["trace_id"], row(3)["trace_id"]])
+        self.assertEqual(self.result()["analyzed"], 3)
+        self.assertFalse(InsightRun.objects.exists())
+
+    def test_unpublished_judgments_are_private_and_yield_to_publication(self):
+        self.fail_discovery()
+        failed_detail = self.detail
+        self.model.reset_mock()
+        self.create(direction="negative")
+        with patch.object(
+            insights,
+            "assess_tasks",
+            return_value=[
+                {"outcome": "success", "reason": "Delivered"},
+                {"outcome": "success", "reason": "Confirmed"},
+            ],
+        ):
+            self.assertTrue(insights.run_next())
+        published = self.result()["traces"]
+        self.assertEqual([r["outcome"] for r in published], ["success", "success"])
+        self.detail = failed_detail
+        self.action("retry")
+        self.assertTrue(insights.run_next())
+        self.assertEqual(self.result()["traces"], published)
+        self.assertEqual(self.assessed, [])
+
+    def test_native_withdrawal_removes_unpublished_judgments_too(self):
+        from apps.core.services.trace_deletion import _withdraw_insights
+
+        self.fail_discovery()
+        pending = Insight.objects.get().pending_decisions
+        self.assertEqual(len(pending), 2)
+        self.assertNotIn("private excerpt", str(pending))
+        _withdraw_insights(
+            TraceDeletionCommand(
+                space_id_at_admission=self.space.pk,
+                agent_id_at_admission=self.agent.pk,
+                sources=[{"trace_id": row(1)["trace_id"]}],
+            )
+        )
+        self.assertIsNone(Insight.objects.get().pending_decisions)
+
     def test_delete_source_withdraws_its_derived_report(self):
         self.create()
         insights.run_next()

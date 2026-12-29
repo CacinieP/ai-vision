@@ -30,13 +30,26 @@ def _sample(row):
     start_ms = int(row["start_time_unix_nano"]) // 1_000_000
     end_ns = row.get("end_time_unix_nano")
     status = row.get("status_code")
+
+    def body(field):
+        value = message_content(preview[field]) or ""
+        if not value.strip() and preview.get(field + "MediaOmitted"):
+            return "[redacted]"
+        return value
+
     return {
         "trace_id": row["trace_id"],
         "start_ms": start_ms,
         "end_ms": int(end_ns) // 1_000_000 if end_ns is not None else start_ms,
-        "input": message_content(preview["input"]) or "",
-        "output": message_content(preview["output"]) or "",
-        "truncated": preview["inputTruncated"] or preview["outputTruncated"],
+        "input": body("input"),
+        "output": body("output"),
+        "truncated": (
+            preview["inputTruncated"]
+            or preview["outputTruncated"]
+            or bool(
+                preview.get("inputMediaOmitted") or preview.get("outputMediaOmitted")
+            )
+        ),
         "is_error": status == 2 if status is not None else None,
         "duration_ms": row.get("duration_ms"),
         "total_tokens": row.get("total_tokens"),

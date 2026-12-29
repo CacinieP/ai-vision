@@ -17,6 +17,7 @@ from .insight_analysis import (
     decide,
     has_result,
 )
+from .insight_content import redacted_only
 from .insight_evidence import read_trace_evidence
 from .insight_execution import observe
 
@@ -305,6 +306,22 @@ def _review(state: State, runtime: Runtime[Session]):
     window.renew()
     count = len(session.observations)
     with observe(window.trace, "review", {"insight.round": count}):
+        spans = session.observations[-1]["spans"]
+        if any(redacted_only(s.get("output", "")) for s in spans) and not any(
+            has_result(s) for s in spans
+        ):
+            # No model can establish the factor for a fully masked case.
+            # Let the UI render its localized inconclusive and no-evidence text.
+            case = session.selected["case"]
+            window.job.investigation = {
+                "category": case["category"],
+                "subcategory": case["subcategory"],
+                "verdict": "inconclusive",
+                "finding": "",
+                "next_step": "",
+                "evidence": [],
+            }
+            return {"route": END}
         route = decide(
             window.job,
             window.trace,

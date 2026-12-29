@@ -14,6 +14,7 @@ from apps.core.trace_query.semantics.observations import timestamp_ns
 
 from .diagnosis_authorization import authorize_diagnosis_agent
 from .insight_analysis import _HIDDEN, _PRIVATE
+from .insight_content import visible_text
 from .insight_source import InsightSourceError
 from .observation_subject_service import ObservationSubjectError
 from .trace_query_service import TraceQueryServiceError, get_default_trace_query_service
@@ -45,46 +46,8 @@ _INTERNAL = re.compile(
 )
 
 
-def _visible(value, depth=0):
-    """Only take explicit text fields. Never stringify an unknown payload."""
-    if depth > 5:
-        return ""
-    if isinstance(value, str):
-        if len(value) > 16_384:
-            return ""
-        text = value.strip()
-        if text.startswith(("{", "[", '"')):
-            try:
-                return _visible(json.loads(text), depth + 1)
-            except (ValueError, RecursionError):
-                return ""
-        return text
-    if isinstance(value, list):
-        for part in reversed(value[-16:]):
-            text = _visible(part, depth + 1)
-            if text:
-                return text
-    if isinstance(value, dict):
-        if value.get("role") not in (None, "assistant", "model", "tool"):
-            return ""
-        if value.get("type") not in (None, "text", "output_text", "message"):
-            return ""
-        for key in (
-            "content",
-            "parts",
-            "text",
-            "output_text",
-            "result",
-            "answer",
-            "messages",
-        ):
-            if key in value:
-                return _visible(value[key], depth + 1)
-    return ""
-
-
 def _excerpt(value):
-    text = _visible(value)
+    text = visible_text(value)
     if not text or _HIDDEN.search(text) or _INTERNAL.search(text):
         return ""
     text = redact_trace_media(text)

@@ -43,15 +43,29 @@ def io_text(value):
     return value if value is None or isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
+def _internal_message(item):
+    # Preserve the visibility boundary before flattening a message to bare
+    # text. A consumer of a stored preview cannot recover its role or type.
+    role = str(item.get("role") or "").strip().casefold()
+    kind = str(item.get("type") or "").strip().casefold()
+    return role not in ("", "user", "assistant", "human", "model", "ai", "tool") or kind not in (
+        "", "message", "text", "input_text", "output_text", "human", "ai", "tool",
+    )
+
+
 def _content_text(content):
     if isinstance(content, str):
         return content if content else None
     if not isinstance(content, list) or not content:
         return None
-    parts, unknown, media = [], [], False
+    parts, unknown, media, internal = [], [], False, False
     for part in content:
         if isinstance(part, str):
             parts.append(part)
+        elif (isinstance(part, dict) and isinstance(part.get("type"), (str, type(None)))
+              and _internal_message(part)
+              and ("text" in part or "content" in part or "parts" in part)):
+            internal = True
         elif (isinstance(part, dict) and part.get("type") in (None, "text", "input_text", "output_text")
               and (isinstance(part.get("text"), str) or isinstance(part.get("content"), str))):
             parts.append(part["text"] if isinstance(part.get("text"), str) else part["content"])
@@ -68,6 +82,8 @@ def _content_text(content):
             unknown.append(part)
     if parts:
         return "\n".join(parts)
+    if internal:
+        return "[REDACTED]"
     if unknown:
         # Keep tool/structured fallback information without reintroducing media.
         return json.dumps(unknown, ensure_ascii=False) if media else None
@@ -77,6 +93,8 @@ def _content_text(content):
 def _message_text(message):
     if not isinstance(message, dict):
         return None
+    if _internal_message(message):
+        return "[REDACTED]"
     content_text = _content_text(message.get("content")) if "content" in message else None
     if content_text not in (None, ""):
         return content_text
@@ -109,10 +127,13 @@ def message_content(raw):
             return text
         if isinstance(value.get("args"), list):
             flat = [item for arg in value["args"] for item in (arg if isinstance(arg, list) else [arg])]
-            parts = [arg if isinstance(arg, str) else arg.get("content", "") if isinstance(arg, dict) else "" for arg in flat]
+            visible = [arg for arg in flat if not isinstance(arg, dict) or not _internal_message(arg)]
+            parts = [arg if isinstance(arg, str) else arg.get("content", "") if isinstance(arg, dict) else "" for arg in visible]
             parts = [part for part in parts if isinstance(part, str) and part]
             if parts:
                 return " › ".join(parts)
+            if len(visible) < len(flat):
+                return "[REDACTED]"
         messages = value.get("messages")
         if isinstance(messages, list) and messages:
             last = messages[-1]
@@ -188,6 +209,24 @@ def _codex_producer(trace, field):
     return False
 
 
+def _omitted_media(raw):
+    """Check the selected message, ignoring attachments in earlier turns."""
+    if "aivision_media_error" not in raw:
+        return False
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
+    if isinstance(value, dict) and isinstance(value.get("messages"), list):
+        value = value["messages"]
+    if isinstance(value, list) and value and isinstance(value[-1], dict) and "role" in value[-1]:
+        value = value[-1]
+    if isinstance(value, dict):
+        value = value.get("content") or value.get("parts") or value
+    blocks = value if isinstance(value, list) else [value]
+    return any(isinstance(b, dict) and b.get("type") == "aivision_media_error" for b in blocks)
+
+
 def _display_preview(
     value, *, user_input=False, literal=False, strip_codex_wrappers=False
 ):
@@ -197,12 +236,15 @@ def _display_preview(
     # be parsed by the final reader-permission filter. Keep canonical IO intact.
     raw = io_text(redact_trace_media(value))
     if raw in (None, ""):
-        return raw, False
+        return raw, False, False
+    # Captions alone cannot distinguish requests with different attachments.
+    # Preserve that loss separately from text truncation, without media IDs.
+    omitted = _omitted_media(raw)
     display = raw if literal else message_content(raw)
     if user_input and strip_codex_wrappers:
         display = _strip_codex_wrappers(display)
     if display == "":
-        return "", False
+        return "", False, omitted
     encode = lambda count: json.dumps({"content": display[:count]}, ensure_ascii=False, separators=(",", ":"))
     # Keep a complete message object so the frontend extracts once, including
     # when the selected user's text itself happens to be valid JSON.
@@ -213,7 +255,7 @@ def _display_preview(
             low = middle
         else:
             high = middle - 1
-    return encode(low), low < len(display)
+    return encode(low), low < len(display), omitted
 
 
 def io_preview(trace):
@@ -244,4 +286,5 @@ def io_preview(trace):
                if trace.get("rootSelectionReason") == "hermes_turn" else {}),
             **{field: value[0] for field, value in values.items()},
             **{field + "Truncated": value[1] for field, value in values.items()},
+            **{field + "MediaOmitted": True for field, value in values.items() if value[2]},
             "inputSource": sources["input"], "outputSource": sources["output"]}

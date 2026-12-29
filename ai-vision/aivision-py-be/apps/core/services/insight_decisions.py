@@ -24,7 +24,7 @@ def decision_key(job: Insight, sample: dict) -> str:
         sample.get("is_error"),
     ]
     return salted_hmac(
-        "aivision.insight.decision.v7",
+        "aivision.insight.decision.v8",
         json.dumps(snapshot, separators=(",", ":")),
         algorithm="sha256",
     ).hexdigest()

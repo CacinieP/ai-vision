@@ -14,9 +14,16 @@ Apply the [initial migration](../aivision-py-be/apps/core/migrations/0050_insigh
 [optional execution history](../aivision-py-be/apps/core/migrations/0052_insight_run.py),
 [calendar periods](../aivision-py-be/apps/core/migrations/0053_insight_review_period.py),
 [agent review](../aivision-py-be/apps/core/migrations/0054_insight_investigation.py),
-[shared decisions](../aivision-py-be/apps/core/migrations/0065_insighttrace_decision_key.py)
-and [node model settings](../aivision-py-be/apps/core/migrations/0066_insight_node_model_connections.py)
-before starting the API and worker. The standard backend entry point runs
+[shared decisions](../aivision-py-be/apps/core/migrations/0065_insighttrace_decision_key.py),
+[node model settings](../aivision-py-be/apps/core/migrations/0066_insight_node_model_connections.py),
+[pending window](../aivision-py-be/apps/core/migrations/0067_insight_pending_end_ms.py)
+and [pending decisions](../aivision-py-be/apps/core/migrations/0068_insight_pending_decisions.py)
+before starting the API and worker. Stop old workers before upgrading. The
+two new nullable fields require no backfill. A previously failed continuous
+job without a saved boundary freezes its window on the first new claim.
+Existing native summaries need [reprojection](../aivision-py-be/apps/core/trace_query/NATIVE_QUERY.md)
+under the new visibility rules. Allow time for managed maintenance to
+rebuild them. The standard backend entry point runs
 `serve_with_projector`, which starts a dedicated `run_insights` child. For
 source development, run these commands from `ai-vision/aivision-py-be` in
 addition to the [API server](../aivision-py-be/README.md).
@@ -50,7 +57,11 @@ the provider can still incur charges.
 - Task assessment sends the selected Space model only numbered input and
   output excerpts (up to 240 characters each) and their truncation flags.
   Topic inference receives the question, target previews, error indicators,
-  any observations and saved labels. Common secrets and identifiers are
+  any observations and saved labels. The worker reads visible message
+  bodies before excerpting and excludes internal reasoning, tool arguments
+  and unrecognized structured blocks. A masked request or reply with no
+  visible content yields an unknown outcome and no inferred explanation.
+  Common secrets and identifiers are
   masked heuristically. Text can still contain sensitive data. Only choose
   a provider approved for that data. The connection UUID follows subsequent
   edits to the connection. Use a new UUID to force a fresh evaluation after
@@ -80,22 +91,24 @@ set for that invocation. The graph has no persistent checkpointer. Django
 renews the claim and checks permissions before each model or evidence call.
 It publishes the cursor, classified cohort and review in one transaction
 after the graph completes. A failed read or invalid decision aborts the
-window. A retry restarts it.
+window. A retry samples the same time range again and checks each source
+snapshot before reusing a decision. Topic discovery and assignment run again
+when required. A failure never publishes partial labels or advances the cursor.
 
 ```mermaid
 flowchart TD
   __start__([Start]) --> sample[Sample and deduplicate]
   sample -.->|Empty| __end__([End])
   sample -.->|Usage| stratify[Select representative targets]
-  sample -.->|Positive or negative| reuse[Load published judgments]
+  sample -.->|Positive or negative| reuse[Load published and job-local judgments]
   reuse -.->|Missing rows| assess[Judge a batch without direction]
   reuse -.->|All found| focus[Select the requested outcome]
   assess -.->|More missing rows| assess
   assess -.->|Done| focus
   focus -.->|No targets| aggregate
   focus -.->|Targets| stratify
-  stratify -.->|No labels| discover[Discover topics and factors]
-  stratify -.->|Saved labels| classify[Assign fixed topics]
+  stratify -.->|No labels| discover[Save new judgments and discover topics]
+  stratify -.->|Saved labels| classify[Save new judgments and assign topics]
   discover -.->|More batches and labels ready| classify
   classify -.->|More batches| classify
   discover -.->|Last batch| aggregate[Audit every Trace and assignment]
@@ -162,17 +175,31 @@ The keyed digest also covers the preview input, output, error flag,
 truncation flag and judgment version. It omits the report question,
 direction, schedule and recording preference. Change the version when the
 judgment rules change. Existing rows without a key remain readable and
-never supply decisions. The worker does not persist preview columns or a
-separate cache. Treat saved observations as sensitive. A model may repeat
+never supply decisions. The worker does not persist preview columns.
+Treat saved observations as sensitive. A model may repeat
 a short source reply verbatim despite the summarization instruction, and
 pattern-based masking cannot remove all identifying details.
 Deleting the last report with a decision removes it from lookup.
 
-Only previously published outcomes and reasons can be reused. Concurrent
+Only published outcomes and reasons may be shared between jobs. Concurrent
 cold starts may both call the model. The worker serializes publication
 per Agent, keeps the first reason for an identical outcome, and rejects
 a conflicting outcome without advancing the cursor. An explicit retry
 can then reuse the published decision.
+
+Before the first topic call, the worker saves validated new decisions for
+this window on the job under the current claim and source deletion fence.
+This private snapshot contains only keyed digests, outcomes and short
+observations. It stays out of report responses and execution spans. If
+discovery fails, retrying the same job reuses matching decisions and
+assesses only new or changed inputs. A published decision takes precedence.
+Failure during assessment itself can still require repeated work.
+
+Publication clears the snapshot in the same transaction as the cursor
+update. Deleting the job removes it. Pending snapshots have no reverse Trace
+index, so native Trace deletion invalidates **all pending snapshots for the
+affected Agent**, including jobs with no published evidence. Unrelated
+published reports remain intact.
 
 The [cohort functions](../aivision-py-be/apps/core/services/insight_cohort.py)
 spread repeated requests across assessment batches where possible. For each
@@ -214,10 +241,10 @@ effect leaves the result open. The worker never infers delivery from the
 root error flag or from keywords in the reply. A preview cannot establish
 facts that require unseen tool receipts.
 
-Only the resulting outcome and short observation are stored. The v7
+Only the resulting outcome and short observation are stored. The v8
 decision key excludes judgments made with the previous contract from reuse.
 Existing reports remain readable. Changing direction or grouping still
-reuses matching v7 decisions.
+reuses matching v8 decisions.
 
 The local `focus` step selects only targets. Discovery and fixed classification
 receive the selected samples and their short observations. They can assign
@@ -254,7 +281,9 @@ actually read. A supported or contradicted conclusion must cite every
 inspected case with a visible output or an observed operation failure.
 An agent root alone is insufficient. The verdict concerns the proposed
 factor, so an observed mistake can support a failure hypothesis.
-An inconclusive result may have no citations. The report
+When the available results are all masked and no failed operation provides
+evidence, the worker records an inconclusive review without calling the
+review model. An inconclusive result may have no citations. The report
 stores the factor, verdict, finding, next check and resolved references.
 The verdict applies to the selected examples only. It does not change
 outcome counts or establish causation. An empty check keeps the previous
@@ -328,7 +357,8 @@ again in the next window if there is no taxonomy.
 The worker pairs a target with the newest opposite outcome in the same analysis
 window, including across model batches. Both inputs must be identical.
 Replies must differ after trimming whitespace. All four previews must be
-nonempty, untruncated and free of detected redactions.
+nonempty, untruncated and free of detected redactions. A media omission
+excludes a pair even if two captions are identical.
 Matching is in memory. Only the comparison Trace ID is stored. Both samples
 must still be in the display window to appear together. Inputs can have
 different conversation histories, so a pair suggests a check and cannot
@@ -377,7 +407,10 @@ midnight to the current Monday at midnight, excluding the upper bound.
 The API freezes both boundaries when the user submits the request. A retry
 keeps those dates even after midnight or a daylight saving change. Running
 again creates a separate analysis. Continuous mode uses the rolling initial
-lookback ending two minutes before the worker runs. Each successful check
+lookback ending two minutes before the worker claims the job. The claim
+freezes this end time. Retry, resume and lease takeover keep the pending
+window until publication. New arrivals within that window can still change
+the newest samples when the worker rereads the source. Each successful check
 advances the exclusive upper bound and schedules the next check 15, 60 or
 1,440 minutes later. The next window begins at the previous upper bound,
 including after a pause. The cursor uses Trace start time. Later arrivals
@@ -513,7 +546,7 @@ From the backend directory, run the worker, API, source and deletion checks.
 export AIVISION_INSIGHT_AGENT="$(mktemp -d)"
 .venv/bin/python manage.py test apps.core.tests.test_insight_agent apps.core.tests.test_insight_evidence apps.core.tests.test_insight_pipeline apps.core.tests.test_insight_decisions apps.core.tests.test_insight_node_models apps.core.tests.test_insight_history
 .venv/bin/python manage.py test apps.core.tests.test_insight_benchmark apps.core.tests.test_insight_packs
-.venv/bin/python manage.py test apps.core.tests.test_insights apps.core.tests.test_insight_runs apps.core.tests.test_insight_scenarios apps.core.tests.test_insight_analysis apps.core.tests.test_insight_source apps.core.tests.test_run_insights apps.core.tests.test_serve_with_projector apps.core.tests.test_native_trace_deletion
+.venv/bin/python manage.py test apps.core.tests.test_insights apps.core.tests.test_insight_runs apps.core.tests.test_insight_scenarios apps.core.tests.test_insight_analysis apps.core.tests.test_insight_source apps.core.tests.test_insight_windows apps.core.tests.test_insight_visible_evidence apps.core.tests.test_run_insights apps.core.tests.test_serve_with_projector apps.core.tests.test_native_trace_deletion
 ```
 
 The optional directory receives `agent.json` with the report and run history

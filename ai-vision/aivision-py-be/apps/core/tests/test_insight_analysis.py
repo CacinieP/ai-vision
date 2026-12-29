@@ -68,7 +68,7 @@ class InsightAnalysisTests(SimpleTestCase):
             },
             {
                 "input": "Install on Mac as user@example.org\naccess_token=credential\n密钥：private",
-                "output": '{"api_key":"another credential"}',
+                "output": '{"result":"Confirmed","api_key":"another credential"}',
                 "is_error": None,
             },
         ]
@@ -220,7 +220,8 @@ class InsightAnalysisTests(SimpleTestCase):
                 example = self.request_example()
                 self.assertEqual(set(example), {"rows", "labels"})
                 self.assertIn("action", example["labels"][0])
-                self.assertEqual(example["rows"], [[0, 1], [1, 1]])
+                # The example itself must not introduce a nonexistent input.
+                self.assertEqual(example["rows"], [[0, 1]])
 
     def test_usage_rows_group_sparse_label_ids_without_dropping_duplicate_inputs(self):
         self.samples *= 20

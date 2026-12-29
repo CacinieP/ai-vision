@@ -428,9 +428,14 @@ def _withdraw_quick_run_receipts(command, token):
 def _withdraw_insights(command):
     # A sample can influence the entire taxonomy, summary and subsequent
     # assignments. Keep recurring configurations paused for explicit recovery.
-    affected = Insight.objects.filter(
+    scoped = Insight.objects.filter(
         space_id=command.space_id_at_admission,
         agent_id=command.agent_id_at_admission,
+    )
+    # Pending judgments have no public Trace rows or reverse index. Discard
+    # them for this Agent even when no completed report used the deleted ID.
+    scoped.filter(pending_decisions__isnull=False).update(pending_decisions=None)
+    affected = scoped.filter(
         traces__trace_id__in=[source["trace_id"] for source in command.sources],
     ).values_list("pk", flat=True)
     ids = list(affected.distinct())
@@ -444,6 +449,7 @@ def _withdraw_insights(command):
         due_at=None,
         error="source_deleted",
         through_ms=None,
+        pending_end_ms=None,
         matched=0,
         sampled=0,
         analyzed=0,

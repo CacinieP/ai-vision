@@ -104,8 +104,9 @@ does not promise that every physical column is publicly queryable.
   last Trace's output and expose nullable `{traceId, spanId, rule}` sources.
   Trace and Session full I/O responses also leave a source null when its
   corresponding value is null. Stored summaries use projection semantics
-  `native-trace-summary-v33-user-id-text`. This invalidates prepared searches
-  that could have excluded a matching user ID. The public Langfuse v1 facade
+  `native-trace-summary-v34-visible-message`. Older summaries and prepared
+  searches must be rebuilt because preview text could have lost a message's
+  internal role or block type before display. The public Langfuse v1 facade
   and observation IO remain unchanged.
 - Canonical IO, usage summaries and environment are trace-level fields. Other
   observation/resource fields project the first non-null value, preferring the canonical root then
@@ -335,7 +336,7 @@ a missing storage capability requires the existing preparation path. Older
 summaries without `_contentIndexV1` require that preparation path until the
 projector backfills them. Adding this index does not change preview
 redaction. Managed maintenance rebuilds older summaries before reuse under
-projection context `native-trace-summary-v33-user-id-text`.
+projection context `native-trace-summary-v34-visible-message`.
 
 Prepared list pages and facets share an identity bound to media visibility.
 Background workers reuse valid, scoped summaries and inspect complete
@@ -634,6 +635,10 @@ and `ioPreview` metadata, without full `inputValue`/`outputValue` copies. These
 previews must not be used for copy, export or content search. Display previews
 select the complete last message before extracting ordered text parts; media
 references are omitted, while literal JSON strings in text remain unchanged.
+When the selected message contains a filtered attachment, `ioPreview` may
+include `inputMediaOmitted: true` or `outputMediaOmitted: true`. This
+distinguishes a caption from a complete text-only request without storing
+the attachment identity or changing either text truncation flag.
 Caption-only preview semantics participate in the projection context so older
 persisted previews are rebuilt through bounded managed projection. Omitting the
 opt-in preserves the complete canonical IO and typed-value contract for existing

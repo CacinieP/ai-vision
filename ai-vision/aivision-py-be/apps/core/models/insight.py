@@ -56,6 +56,12 @@ class Insight(models.Model):
     due_at = models.DateTimeField(null=True, default=timezone.now, db_index=True)
     claim = models.UUIDField(null=True)
     through_ms = models.PositiveBigIntegerField(null=True)
+    # Continuous checks keep this exclusive end until publication. Their start
+    # is the published cursor, or this end minus the fixed initial lookback.
+    pending_end_ms = models.PositiveBigIntegerField(null=True)
+    # Private, validated outcomes for the current window only. Keyed by the
+    # same scoped digest as published evidence, never by raw previews.
+    pending_decisions = models.JSONField(null=True)
     matched = models.PositiveBigIntegerField(default=0)
     sampled = models.PositiveBigIntegerField(default=0)
     analyzed = models.PositiveBigIntegerField(default=0)

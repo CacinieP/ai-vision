@@ -165,7 +165,7 @@ class InsightView(APIView):
             user=request.user,
             space=self.ctx.space,
             agent=self.agent,
-        )
+        ).defer("pending_decisions")
 
     def handle_exception(self, exc):
         if isinstance(exc, InsightError):

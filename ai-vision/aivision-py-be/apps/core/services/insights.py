@@ -188,20 +188,24 @@ class AnalysisWindow:
 
     keys: dict = field(default_factory=dict)
     decisions: dict = field(default_factory=dict)
+    unpublished: dict = field(default_factory=dict)
     missing: list = field(default_factory=list)
     unresolved: list = field(default_factory=list)
     rechecking: bool = False
     targets: list = field(default_factory=list)
     labels: dict = field(default_factory=dict)
 
-    def renew(self):
+    def renew(self, *, checkpoint=False):
         # Fence every additional model call and tool read, including comparisons.
         job = self.job
         with transaction.atomic():
             fence_native_trace_writes(ttl=timedelta(minutes=4))
-            if not Insight.objects.filter(pk=job.pk, claim=job.claim).update(
-                due_at=timezone.now() + timedelta(minutes=5)
-            ):
+            updates = {"due_at": timezone.now() + timedelta(minutes=5)}
+            if checkpoint and self.unpublished:
+                # All judgments passed validation. Commit them once, under the
+                # current lease and deletion fence, before paid topic work.
+                updates["pending_decisions"] = self.unpublished
+            if not Insight.objects.filter(pk=job.pk, claim=job.claim).update(**updates):
                 raise ExecutionStopped()
             return authorize(job.user, job.space.uuid, job.agent.uuid)
 
@@ -231,6 +235,15 @@ class AnalysisWindow:
         with observe(self.trace, "reuse", {}) as attrs:
             self.keys = {s["trace_id"]: decision_key(self.job, s) for s in self.samples}
             self.decisions = load_decisions(self.job, self.keys.values())
+            # Re-read the source on every attempt. Only this job can resume
+            # its exact snapshots, and another publication takes precedence.
+            pending = self.job.pending_decisions or {}
+            self.unpublished = {
+                key: pending[key]
+                for key in self.keys.values()
+                if key in pending and key not in self.decisions
+            }
+            self.decisions.update(self.unpublished)
             self.missing = assessment_batches(
                 [
                     s
@@ -260,7 +273,8 @@ class AnalysisWindow:
                 if result is None:
                     self.unresolved.append(sample)
                 else:
-                    self.decisions[self.keys[sample["trace_id"]]] = result
+                    key = self.keys[sample["trace_id"]]
+                    self.decisions[key] = self.unpublished[key] = result
             if len(self.unresolved) > MODEL_BATCH_SIZE:
                 raise InsightAnalysisError()
             if self.unresolved and index + 1 == len(self.missing):
@@ -312,7 +326,7 @@ class AnalysisWindow:
     def process(self, index):
         job, trace = self.job, self.trace
         batch = self.batches[index]
-        self.renew()
+        self.renew(checkpoint=index == 0 and bool(self.missing))
         phase = "classify" if job.categories else "discover"
         with observe(trace, phase, {"insight.sample_count": len(batch)}):
             result = analyze_traces(
@@ -375,10 +389,11 @@ def _execute(job, trace):
     if job.period != Insight.Period.ROLLING:
         start, end = job.window_start_ms, job.window_end_ms
     else:
-        anchor = timezone.now() if job.interval_minutes else job.gmt_create
-        end = int(anchor.timestamp() * 1000)
-        if job.interval_minutes:
-            end -= INGEST_LAG_MS
+        end = (
+            job.pending_end_ms
+            if job.interval_minutes
+            else int(job.gmt_create.timestamp() * 1000)
+        )
         start = end - job.days * DAY_MS if first else job.through_ms
     with native_trace_writer(space_uuid=job.space.uuid, agent_uuid=job.agent.uuid):
         window = AnalysisWindow(job, start, end, trace)
@@ -398,6 +413,8 @@ def _execute(job, trace):
                 verify_decisions(job, evidence)
                 InsightTrace.objects.bulk_create(evidence)
                 job.claim = None
+                job.pending_end_ms = None
+                job.pending_decisions = None
                 job.state = State.COMPLETE
                 job.due_at = None
                 if job.interval_minutes:
@@ -411,6 +428,8 @@ def _execute(job, trace):
                         "claim",
                         "due_at",
                         "through_ms",
+                        "pending_end_ms",
+                        "pending_decisions",
                         "matched",
                         "sampled",
                         "analyzed",
@@ -445,6 +464,11 @@ def run_next():
         job = owned.select_related("user", "space", "agent").first()
         if not job:
             return True
+        # Freeze the window in the claim transaction, before the first read.
+        # A retry or a worker taking over an expired lease must not move it.
+        if job.interval_minutes and job.pending_end_ms is None:
+            job.pending_end_ms = int(now.timestamp() * 1000) - INGEST_LAG_MS
+            job.save(update_fields=["pending_end_ms"])
         trace = None
         if job.record_execution:
             # The claim holds the job lock until its run exists. Close any

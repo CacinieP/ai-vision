@@ -508,6 +508,52 @@ class InsightAgentTests(TestCase):
         self.assertEqual(report["error"], "invalid_analysis")
         self.assertFalse(report["traces"] or report["through_ms"])
 
+    def test_invalid_discovery_retries_only_topics_after_reloading_the_job(self):
+        self.load()
+        self.create(record_execution=True, investigate=False)
+        requests = []
+
+        def model(*args, **kwargs):
+            batch = kwargs["json"]["test_input"]["spans"][0]["batch"]
+            requests.append((batch.get("direction"), len(batch["samples"])))
+            if "direction" in batch and sum(d is not None for d, _ in requests) <= 2:
+                # No assignment may be manufactured for an undefined label.
+                return decision(
+                    {
+                        "labels": [],
+                        "rows": [[i, 7] for i in range(len(batch["samples"]))],
+                    }
+                )
+            return self.respond(*args, **kwargs)
+
+        self.http.side_effect = model
+        for _ in range(2):
+            data = self.execute("failed")["data"]
+            self.assertEqual(data["error"], "invalid_analysis")
+            self.assertFalse(data["traces"] or data["through_ms"] or data["categories"])
+            self.assertNotIn("pending_decisions", data)
+            self.assertFalse(self.job.traces.exists())
+            self.assertFalse(insights.run_next())
+            response = self.client.patch(
+                self.url + self.query, {"action": "retry"}, format="json"
+            )
+            self.assertEqual(response.status_code, 200)
+        report = self.execute()["data"]
+        self.assertEqual(report["analyzed"], len(self.expected))
+        self.assertEqual(
+            sum(size for direction, size in requests if direction is None),
+            len(self.expected),
+        )
+        runs = list(self.job.runs.order_by("pk"))
+        self.assertEqual([r.state for r in runs], ["failed", "failed", "succeeded"])
+        for run in runs[1:]:
+            nodes = {s["name"]: s["attributes"] for s in run.spans}
+            self.assertEqual(
+                nodes["insight.reuse"]["insight.reused_count"], len(self.expected)
+            )
+            self.assertNotIn("insight.assess", nodes)
+        self.assertIsNone(self.job.pending_decisions)
+
     def test_partial_detail_does_not_publish_or_send_review(self):
         self.load()
         self.create()
