@@ -190,26 +190,25 @@ function LoongSuiteGuide({
             : nodeRun),
       })
     } else {
-      const showExample =
-        guide.mode === "exampleOnly" || (complete && !!guide.example)
+      const showExample = complete && !!guide.example
       const command = setupCommands(guide, showExample)
       const file = exampleFiles[guide.language]
-      const modeSelector =
-        guide.example && guide.mode !== "exampleOnly" ? (
-          <Tabs
-            value={complete ? "complete" : "existing"}
-            onValueChange={(value) => setComplete(value === "complete")}
-          >
-            <TabsList className="h-7">
-              <TabsTrigger value="existing">
-                {t("frameworkOnboarding.existingCode")}
-              </TabsTrigger>
-              <TabsTrigger value="complete">
-                {t("frameworkOnboarding.completeExample")}
-              </TabsTrigger>
-            </TabsList>
-          </Tabs>
-        ) : undefined
+
+      const modeSelector = guide.example ? (
+        <Tabs
+          value={complete ? "complete" : "existing"}
+          onValueChange={(value) => setComplete(value === "complete")}
+        >
+          <TabsList className="h-7">
+            <TabsTrigger value="existing">
+              {t("frameworkOnboarding.existingCode")}
+            </TabsTrigger>
+            <TabsTrigger value="complete">
+              {t("frameworkOnboarding.completeExample")}
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
+      ) : undefined
       if (command?.install)
         blocks.push({
           ...clipboard,
@@ -232,11 +231,9 @@ function LoongSuiteGuide({
           value: guide.example,
           headerLeft: modeSelector,
           headerRight: download(file.label, guide.example),
-          description: t(
-            guide.id === "local-agents"
-              ? "loongsuite.offline"
-              : "loongsuite.example"
-          ),
+          description: guide.language === "Go"
+            ? null
+            : t("loongsuite.example"),
         })
       if (command)
         blocks.push({
@@ -432,7 +429,6 @@ function LoongSuiteGuide({
             </p>
             {guide.id === "agentscope" && <p>{t("loongsuite.scope")}</p>}
             {guide.id === "vertexai" && <p>{t("loongsuite.vertex")}</p>}
-            {guide.id === "mcp-workflow" && <p>{t("loongsuite.workflow")}</p>}
             {go && <p>{t("loongsuite.goPrivacy")}</p>}
             {guide.language === "Python" && (!complete || !guide.example) && (
               <p>{t("loongsuite.existing")}</p>

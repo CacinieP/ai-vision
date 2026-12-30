@@ -95,13 +95,13 @@
     "agentSdk": "Agent SDKs",
     "modelSdk": "Model SDKs",
     "tools": "Tool protocols",
-    "scope": "The example uses AgentScope 1.0.21 and MCP 1.x, not AgentScope 2.x. Check greenlet and tqdm in existing projects.",
+    "scope": "The AgentScope example targets 1.0.21. Check existing SDK and dependency compatibility.",
     "description": "Python, Go, Java, TypeScript and Go (Eino) projects can send traces to AI Vision through framework callbacks or existing instrumentation.",
     "supportIntro": "Choose a language and integration type, then select a framework, SDK, tool or plugin to see the setup steps.",
     "existing": "Run in your existing project. Replace app.py with your entry point and disable duplicate instrumentation first.",
     "adk": "Google ADK 2.17.1 includes tracing. The command disables the duplicate ADK plugin only for this process to avoid counting tokens twice.",
-    "source": "Use a separate virtual environment and install only one OpenAI Agents plugin variant. The example uses simulated usage; leave model keys unset. If your custom model does not emit a generation span, wrap inference in generation_span inside get_response and record actual usage. Do not add a second span.",
-    "example": "Save the named file in an empty directory. Use a fresh virtual environment for Python. This tests collection without a live model."
+    "source": "Use a separate virtual environment and install one OpenAI Agents plugin variant. The example calls a real model; configure the provider’s model and credentials. If a custom model has no generation span, verify usage and avoid recording a duplicate.",
+    "example": "Save the named file in an empty directory. Use a fresh virtual environment for Python. Set the model SDK’s API key and endpoint for your provider before running the example."
   },
   "upgradeGuide": {
     "teamOverrides": "The last successful cast saved the effective overrides, including external database connection settings and credentials. This command lists exported variable names. The upgrade clears AIV_VAR_* in its own shell so older overrides cannot replace saved settings. Restore missing settings from the original host before proceeding.",

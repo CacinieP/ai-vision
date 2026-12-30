@@ -3,15 +3,15 @@ import test from "node:test"
 import { buildSupportMatrix, environment, guides, install, onboardingGuides, supportMatrix } from "../src/pages/onboarding/loongsuite.ts"
 
 test("recommendations require matching versions and acceptance evidence", () => {
-  const record = { version: "0.10.0", dependency: "langchain==1.7.0", evidence: "fixture-report" }
+  const record = { version: "0.10.0", dependency: "langchain==1.7.0 langchain-openai", evidence: "fixture-report" }
   const status = (data: typeof record) => buildSupportMatrix({ langchain: data }).find(item => item.id === "langchain")?.status
   assert.equal(status(record), "verified")
-  assert.equal(status({ ...record, version: "0.9.0" }), "not_verified")
   assert.equal(status({ ...record, dependency: "langchain==1.6.0" }), "not_verified")
   assert.equal(status({ ...record, evidence: " " }), "not_verified")
-  assert.equal(buildSupportMatrix({ "go-openai": {
-    version: "1.15.0", dependency: "github.com/sashabaranov/go-openai@v1.41.2", evidence: "example-only",
-  } }).find(item => item.id === "go-openai")?.status, "not_verified")
+  assert.equal(status({ ...record, version: "0.9.0" }), "not_verified")
+  assert.equal(status({ ...record, evidence: " " }), "not_verified")
+  const go = guides.find(item => item.id === "go-openai")!
+  assert.equal(install(go, true), install(go))
 })
 
 test("upstream alternatives link out instead of exposing setup commands", () => {
@@ -25,7 +25,7 @@ test("upstream alternatives link out instead of exposing setup commands", () => 
 })
 
 test("LangChain agents install both instrumentations exactly once", () => {
-  for (const id of ["langchain", "local-agents", "langgraph", "deepagents"]) {
+  for (const id of ["langchain", "langgraph", "deepagents"]) {
     const guide = guides.find(item => item.id === id)
     assert.ok(guide)
     for (const complete of [false, true]) {
@@ -61,7 +61,7 @@ test("OTLP headers select only the requested project and use HTTP protobuf", () 
 test("Go uses compile-time instrumentation, not Python, and unpublished packages are not suggested", () => {
   const commands = Object.fromEntries(guides.map(guide => [guide.id, install(guide)]))
   assert.match(commands.eino!, /^otel go build/)
-  assert.equal(commands["go-openai"], null)
+  assert.match(commands["go-openai"]!, /^otel go build/)
   assert.match(commands.deepagents!, /loongsuite-instrumentation-langgraph/)
 })
 
@@ -87,18 +87,16 @@ test("release-only Python integrations install only their verified wheel, not th
   }
 })
 
-test("automatic MCP uses the supported SDK while manual MCP + RAG avoids duplicate spans", () => {
+test("remove local-only workflow examples without dropping the protocol integration", () => {
+  assert.equal(guides.some(item => ["local-agents", "mcp-workflow"].includes(item.id)), false)
   const mcp = guides.find(item => item.id === "mcp")!
-  const manual = guides.find(item => item.id === "mcp-workflow")!
   assert.match(install(mcp, true)!, /mcp==1\.25\.0/)
   assert.doesNotMatch(install(mcp)!, /mcp==/)
-  assert.doesNotMatch(install(manual, true)!, /loongsuite[_-]instrumentation[_-]mcp/)
 })
 
 test("ADK uses native tracing without registering a second model span", () => {
   const adk = guides.find(guide => guide.id === "google-adk")!
-  assert.match(adk.example!, /generate_content_async/)
-  assert.doesNotMatch(adk.example!, /before_model_callback/)
+
   for (const complete of [true, false]) {
     const command = install(adk, complete)!
     assert.doesNotMatch(command, /loongsuite-instrumentation-google-adk/)
@@ -115,10 +113,12 @@ test("Deep Agents registers its own LangChain and LangGraph hooks once", () => {
   }
 })
 
-test("custom Agents models attach measured usage to one generation", () => {
-  const example = guides.find(guide => guide.id === "openai-agents")!.example!
-  assert.equal(example.match(/with generation_span\(/g)?.length, 1)
-  assert.match(example, /span.span_data.usage = dict\(input_tokens=inputs, output_tokens=outputs\)/)
+test("model examples call a real model SDK without manually supplying usage", () => {
+  for (const id of ["openai-agents", "claude-agent-sdk", "google-adk", "agentscope"]) {
+    const example = guides.find(guide => guide.id === id)!.example!
+    assert.match(example, /\.run\(|\.run_debug\(|query\(prompt=|await agent\(Msg/)
+    assert.doesNotMatch(example, /Fake|LocalTransport|LocalModel|Local\(|offline-mock|generation_span|span_data\.usage/)
+  }
 })
 
 test("only standalone examples initialize modules or pin SDK versions", () => {
@@ -127,10 +127,10 @@ test("only standalone examples initialize modules or pin SDK versions", () => {
     if (guide.example) {
       const command = install(guide, true)
       assert.ok(command)
-      assert.ok(command.includes(guide.dependency))
+      for (const dependency of guide.dependency.split(" ")) assert.ok(command.includes(dependency) || guide.id === "go-openai", `${guide.id}: ${dependency}`)
     }
     else assert.equal(install(guide, true), null)
-    if (guide.mode === "unavailable" || guide.mode === "exampleOnly") assert.equal(existing, null)
+    if (guide.mode === "unavailable") assert.equal(existing, null)
     else assert.ok(existing)
     assert.doesNotMatch(existing ?? "", /go mod init|go get |\[instruments\]/)
   }

@@ -4,12 +4,33 @@ function goGuide(
   category: Guide["category"],
   id: string,
   name: string,
-  dependency: string
+  dependency: string,
+  example?: string
 ): Guide {
-  return { language: "Go", category, id, name, dependency }
+  return { language: "Go", category, id, name, dependency, example }
 }
 
 export const goGuides = [
+  goGuide("framework", "eino", "Eino", "github.com/cloudwego/eino/compose@v0.7.13", `package main
+
+import (
+    "context"
+    "fmt"
+
+    "github.com/cloudwego/eino/compose"
+)
+
+func main() {
+    chain := compose.NewChain[int, int]()
+    chain.AppendLambda(compose.InvokableLambda(func(ctx context.Context, number int) (int, error) {
+        return number * 2, nil
+    }))
+    run, err := chain.Compile(context.Background())
+    if err != nil { panic(err) }
+    result, err := run.Invoke(context.Background(), 2)
+    if err != nil { panic(err) }
+    fmt.Println(result)
+}`),
   goGuide(
     "framework",
     "langchaingo",

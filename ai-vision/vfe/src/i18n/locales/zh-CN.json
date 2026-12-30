@@ -95,13 +95,13 @@
     "agentSdk": "Agent SDK",
     "modelSdk": "模型 SDK",
     "tools": "工具协议",
-    "scope": "示例使用 AgentScope 1.0.21 和 MCP 1.x。已有项目请检查 greenlet 和 tqdm 依赖；此示例不适用于 AgentScope 2.x。",
+    "scope": "AgentScope 示例对应 1.0.21。已有项目请先核对 SDK 和依赖版本兼容性。",
     "description": "Python、Go、Java、TypeScript 和 Go（Eino）项目可通过框架回调或已有埋点，将轨迹发送到 AI Vision。",
     "supportIntro": "选择开发语言和接入类型，再选择对应的框架、SDK、工具或插件，查看接入步骤。",
     "existing": "在已有项目中运行，按实际入口替换 app.py。请先关闭重复插桩。",
     "adk": "Google ADK 2.17.1 自带追踪。启动命令仅对当前进程禁用重复的 ADK 插件，避免同一次调用计算两次 Token。",
-    "source": "请使用独立虚拟环境，不要同时安装 OpenAI Agents 的两个插件版本。示例使用模拟用量，请勿设置模型密钥。自定义模型若未生成模型节点，请在 get_response 中用 generation_span 包裹推理并写入实际用量。已有模型节点时不要重复添加。",
-    "example": "在空目录中按文件名保存示例，Python 请用独立虚拟环境。仅测试本地采集，不调用真实模型。"
+    "source": "请使用独立虚拟环境，只安装一种 OpenAI Agents 插件。示例调用真实模型服务，使用前请配置服务商的模型和凭据。自定义模型若没有模型节点，请核对实际用量，避免重复记录。",
+    "example": "在空目录中按文件名保存示例，Python 请用独立虚拟环境。运行前配置模型 SDK 对应服务商的 API Key 和接口地址。"
   },
   "upgradeGuide": {
     "teamOverrides": "上次成功部署已保存实际生效的设置，包括外部数据库的连接参数与凭据。此命令只列出已导出的变量名。升级命令会在子终端内清除 AIV_VAR_*，防止旧变量覆盖现有设置。设置缺失时，先从原主机恢复。",

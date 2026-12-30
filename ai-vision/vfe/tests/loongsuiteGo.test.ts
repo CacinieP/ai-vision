@@ -5,12 +5,18 @@ import { goGuides } from "../src/pages/onboarding/loongsuiteGo.ts"
 
 test("Go version ranges are guidance, not install commands for existing modules", () => {
   for (const guide of goGuides) {
-    assert.equal(setupCommands(guide, true), null, guide.id)
     const commands = setupCommands(guide)
     assert.ok(commands, guide.id)
-    assert.equal(commands.install, null, guide.id)
-    assert.match(commands.run, /^otel go build /, guide.id)
+    assert.equal(commands.run.startsWith("otel go build "), true, guide.id)
     assert.doesNotMatch(commands.run, /go (get|mod init)|[≥∞]/, guide.id)
+    if (guide.example) {
+      assert.equal(guide.id === "eino", true, guide.id)
+      assert.equal(commands.install, null, guide.id)
+      assert.match(setupCommands(guide, true)?.install ?? "", /^go mod init example\.org\/tracecheck && go get /, guide.id)
+    } else {
+      assert.equal(commands.install, null, guide.id)
+      assert.equal(setupCommands(guide, true), null, guide.id)
+    }
   }
 })
 
