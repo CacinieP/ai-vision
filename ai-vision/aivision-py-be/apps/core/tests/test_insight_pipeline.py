@@ -23,6 +23,123 @@ def sample(index, question, answer, *, truncated=False):
 
 
 class DiscoveryTests(SimpleTestCase):
+    def test_success_discovery_balances_repeated_templates_without_dropping_rows(self):
+        rows = []
+        for i in range(100):
+            if i % 5 == 3:
+                rows.append(sample(i, f"Read scale {i}", "Mass recorded"))
+            elif i % 5 == 4:
+                rows.append(sample(i, f"Translate notice {i}", "Translation sent"))
+            else:
+                rows.append(sample(i, f"Reset scanner {i}", "Scanner ready"))
+        job = insights.Insight(direction="positive", categories=[])
+        window = insights.AnalysisWindow(job, 0, 1001, None, targets=rows)
+        window.stratify()
+        first, *rest = window.batches
+        counts = Counter(r["input"].split()[0] for r in first)
+        self.assertEqual(len(window.batches), 3)
+        self.assertEqual(len(first), 20)
+        self.assertEqual(len(counts), 3)
+        self.assertLessEqual(max(counts.values()) - min(counts.values()), 1)
+        self.assertCountEqual([r for b in window.batches for r in b], rows)
+        window.stratify()
+        self.assertEqual(window.batches, [first, *rest])
+
+    def test_problem_neighbors_keep_evidence_distinct_and_restore_trace_order(self):
+        from unittest.mock import patch
+
+        rows = [
+            sample(0, "Route 12 tickets to the night shift", "Sent 9 tickets"),
+            sample(1, "Check scanner", "Cannot connect"),
+            sample(2, "Route 14 tickets to the night shift", "Sent 8 tickets"),
+            sample(3, "Check scanner", "Sensor jam"),
+        ]
+        job = insights.Insight(
+            direction="negative",
+            categories=[
+                {
+                    "name": "Support",
+                    "subcategories": [
+                        {"name": k} for k in ("missing", "offline", "jam")
+                    ],
+                }
+            ],
+            space_id=1,
+        )
+        window = insights.AnalysisWindow(job, 0, 1001, None, samples=rows)
+        window.keys = {r["trace_id"]: r["trace_id"] for r in rows}
+        window.decisions = {
+            k: {"outcome": "problem", "reason": f"observation {k}"} for k in window.keys
+        }
+        window.focus()
+        window.stratify()
+        (batch,) = window.batches
+        self.assertEqual([r["trace_id"] for r in batch], ["0", "2", "1", "3"])
+        self.assertEqual(
+            [r["output"] for r in batch[:2]], ["Sent 9 tickets", "Sent 8 tickets"]
+        )
+        self.assertEqual(batch[1]["observation"], "observation 2")
+        result = {
+            "summary": "Incomplete routing and unavailable scanners.",
+            "categories": [
+                {
+                    "name": "Support",
+                    "description": "Support issues",
+                    "subcategories": [
+                        {"name": k, "action": "Check logs", "indices": indices}
+                        for k, indices in [
+                            ("missing", [0, 1]),
+                            ("offline", [2]),
+                            ("jam", [3]),
+                        ]
+                    ],
+                }
+            ],
+        }
+        with (
+            patch.object(window, "renew"),
+            patch.object(insights.Insight, "space"),
+            patch.object(insights, "analyze_traces", return_value=result),
+        ):
+            window.process(0)
+        window.aggregate()
+        self.assertEqual(
+            [(r.trace_id, r.subcategory, r.reason) for r in window.evidence],
+            [
+                ("0", "missing", "observation 0"),
+                ("1", "offline", "observation 1"),
+                ("2", "missing", "observation 2"),
+                ("3", "jam", "observation 3"),
+            ],
+        )
+
+    def test_problem_ordering_preserves_sample_selection_and_call_budget(self):
+        rows = [sample(i, f"Inspect door {i}", f"Unlatched {i}") for i in range(500)]
+        rows[25] = sample(25, "Dry run", "Unexpected write")
+        for direction in ("negative", "positive", "usage"):
+            for saved in ([], [{"name": "Existing"}]):
+                job = insights.Insight(direction=direction, categories=saved)
+                window = insights.AnalysisWindow(
+                    job, 0, 1001, None, samples=rows, targets=rows
+                )
+                window.stratify()
+                original = list(insights._batches(rows, discover=not saved))
+                self.assertEqual(len(window.batches), 13)
+                if direction != "usage" and not saved:
+                    self.assertLess(len(window.batches[0]), 40)
+                    self.assertIn(rows[25], window.batches[0])
+                    self.assertCountEqual(
+                        [s["trace_id"] for b in window.batches for s in b],
+                        [s["trace_id"] for s in rows],
+                    )
+                    continue
+                for before, after in zip(original, window.batches, strict=True):
+                    self.assertCountEqual(
+                        [s["trace_id"] for s in before], [s["trace_id"] for s in after]
+                    )
+                    if direction == "usage":
+                        self.assertEqual(before, after)
+
     def test_contrasting_replies_stay_together_across_page_boundaries(self):
         first = [sample(i, f"Find flight {i}", "Only checked.") for i in range(40)]
         second = [sample(40 + i, f"Find flight {i}", "Booked.") for i in range(40)]
@@ -58,7 +175,7 @@ class DiscoveryTests(SimpleTestCase):
     def test_partial_and_odd_groups_preserve_all_inputs_within_call_budget(self):
         for size in (1, 39, 40, 41, 79, 81, 441, 499, 500):
             rows = [
-                sample(i, f"task {i%9}", str(i % 5), truncated=i % 7 == 0)
+                sample(i, f"task {i % 9}", str(i % 5), truncated=i % 7 == 0)
                 for i in range(size)
             ]
             for discover in (True, False):
@@ -70,6 +187,26 @@ class DiscoveryTests(SimpleTestCase):
                     [str(i) for i in range(size)],
                 )
                 self.assertEqual(batches, list(insights._batches(rows, discover)))
+
+    def test_compact_discovery_keeps_pairs_together_even_at_odd_boundaries(self):
+        for n in (41, 59, 61, 77, 79, 80, 81, 100, 498, 499, 500):
+            samples = [sample(i, f"Move box {i // 2}", f"Moved {i}") for i in range(n)]
+            job = insights.Insight(direction="negative", categories=[])
+            window = insights.AnalysisWindow(
+                job, 0, 1001, None, samples=samples, targets=samples
+            )
+            window.stratify()
+            self.assertEqual(len(window.batches), (n + 39) // 40)
+            self.assertCountEqual(
+                [s["trace_id"] for b in window.batches for s in b],
+                [s["trace_id"] for s in samples],
+            )
+            for b in window.batches:
+                self.assertLessEqual(len(b), 40)
+                for name, count in Counter(s["input"] for s in b).items():
+                    self.assertEqual(
+                        count, 1 if n % 2 and name == samples[-1]["input"] else 2
+                    )
 
 
 class EvidenceBoundaryTests(SimpleTestCase):

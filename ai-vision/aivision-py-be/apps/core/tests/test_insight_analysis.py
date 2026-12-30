@@ -84,8 +84,9 @@ class InsightAnalysisTests(SimpleTestCase):
     def batch(self):
         return self.post.call_args.kwargs["json"]["test_input"]["spans"][0]["batch"]
 
-    def analyze(self, categories=None, direction="usage"):
+    def analyze(self, categories=None, direction="usage", **options):
         return analyze_traces(
+            **options,
             space_id="space",
             model_connection_uuid="model",
             question="Help with {{unknown}}?",
@@ -218,10 +219,266 @@ class InsightAnalysisTests(SimpleTestCase):
                 self.assertEqual(item["output"], observations[index]["output"])
                 self.assertEqual(item["observation"], decisions[index]["reason"])
                 example = self.request_example()
-                self.assertEqual(set(example), {"rows", "labels"})
+                self.assertEqual(set(example), {"factors", "labels"})
                 self.assertIn("action", example["labels"][0])
                 # The example itself must not introduce a nonexistent input.
-                self.assertEqual(example["rows"], [[0, 1]])
+                self.assertEqual([(r[0], r[-1]) for r in example["factors"]], [(0, 1)])
+
+    def test_practices_retain_recovered_success_and_do_not_replace_observations(self):
+        self.samples = [
+            dict(s, observation="Reading returned after retry") for s in self.samples
+        ]
+        self.samples[0]["is_error"] = True
+        factors = [[0, "Read on retry", 1], [1, "Confirmed reading", 2]]
+        labels = [
+            _label(1, "Retry", action="Verify retry limits"),
+            _label(2, "Confirmation", action="Verify receipt"),
+        ]
+        self.post.return_value.json.return_value = _result(
+            factors=factors, labels=labels
+        )
+        report = self.analyze(direction="positive")
+        self.assertEqual(len(report["categories"][0]["subcategories"]), 2)
+        self.assertNotIn("Read on retry", str(report))
+        self.assertNotIn("is_error", self.batch()["samples"][0])
+        self.assertTrue(self.samples[0]["is_error"])
+        self.assertEqual(
+            self.batch()["samples"][0]["observation"], "Reading returned after retry"
+        )
+        self.assertNotIn(
+            "2 to 6", self.post.call_args.kwargs["json"]["spec"]["system_prompt"]
+        )
+        self.post.return_value.json.return_value = _result(
+            factors=[[0, "Read on retry", 1], [1, "New method", 0]]
+        )
+        first, unmatched = self.analyze(report["categories"], "positive")["categories"]
+        self.assertEqual(first["subcategories"][0]["indices"], [0])
+        self.assertEqual(unmatched["name"], "__unmatched__")
+
+    def test_problem_discovery_example_can_distinguish_sibling_factors(self):
+        self.samples = [
+            {"input": "Send parcel", "output": result, "observation": result}
+            for result in ("Recipient unknown", "Insufficient postage")
+        ]
+        self.post.return_value.json.return_value = _result(
+            labels=[
+                _label(1, "Routing", action="Verify address"),
+                _label(2, "Payment", action="Verify fee"),
+            ],
+            rows=[[0, 1], [1, 2]],
+        )
+        self.analyze(direction="negative")
+        example = self.request_example()
+        groups = example["labels"]
+        self.assertEqual(len({g["topic"] for g in groups}), 1)
+        self.assertEqual(len({g["subtopic"] for g in groups}), 2)
+        self.assertEqual(
+            {v for _, _, v in example["factors"]}, {g["label"] for g in groups}
+        )
+        self.post.return_value.json.return_value = _result(**example)
+        report = self.analyze(direction="negative")
+        self.assertEqual(len(report["categories"][0]["subcategories"]), 2)
+
+    def test_problem_discovery_keeps_all_indices_at_the_subtopic_limit(self):
+        self.samples = [
+            {
+                "input": f"Run job {i}",
+                "output": "Blocked",
+                "observation": "Missing step",
+            }
+            for i in range(31)
+        ]
+        labels = [_label(i, f"Step {i}", action="Check step") for i in range(1, 32)]
+        factors = [[i, "Step missing", i + 1] for i in range(31)]
+        self.post.return_value.json.return_value = _result(
+            factors=factors, labels=labels
+        )
+        with self.assertRaises(InsightAnalysisError):
+            self.analyze(direction="negative")
+        factors[-1][-1] = 1
+        self.post.return_value.json.return_value = _result(
+            factors=factors, labels=labels[:30]
+        )
+        report = self.analyze(direction="negative")
+        groups = report["categories"][0]["subcategories"]
+        self.assertEqual(len(groups), 30)
+        self.assertEqual(groups[0]["indices"], [0, 30])
+        system = self.post.call_args.kwargs["json"]["spec"]["system_prompt"]
+        self.assertIn("more than 30", system)
+
+    def test_problem_factors_are_transient_complete_and_direction_scoped(self):
+        self.samples = [dict(s, observation="Failure observed") for s in self.samples]
+        labels = [_label(1, "Routing", action="Check route")]
+        factors = [[0, "Transient signal", 1], [1, "Transient signal", 1]]
+        self.post.return_value.json.return_value = _result(
+            factors=factors, labels=labels
+        )
+        report = self.analyze(direction="negative")
+        self.assertNotIn("Transient signal", str(report))
+        with self.assertRaises(InsightAnalysisError):
+            self.analyze(direction="usage")
+        with self.assertRaises(InsightAnalysisError):
+            self.analyze(report["categories"], direction="negative")
+        self.post.return_value.json.return_value = _result(
+            factors=factors, categories=[_topic(("Linux", [0, 1]))]
+        )
+        with self.assertRaises(InsightAnalysisError):
+            self.analyze(direction="usage")
+        for bad in (
+            factors[:1],
+            factors[::-1],
+            [factors[0]] * 2,
+            [[0, " ", 1], factors[1]],
+            [[0, "a" * 81, 1], factors[1]],
+            [[0, "Missing", 0], factors[1]],
+            [[0, "Missing", 2], factors[1]],
+            [[0, "Missing", True], factors[1]],
+        ):
+            self.post.return_value.json.return_value = _result(
+                factors=bad, labels=labels
+            )
+            with self.assertRaises(InsightAnalysisError):
+                self.analyze(direction="negative")
+
+    def test_fixed_factors_allow_abstention_but_cannot_change_the_taxonomy(self):
+        self.samples = [dict(s, observation="Missing result") for s in self.samples]
+        for group in self.saved[0]["subcategories"]:
+            group["action"] = "Inspect permissions"
+        factors = [[0, "Permission denied", 2], [1, "Connection failed", 0]]
+        self.post.return_value.json.return_value = _result(factors=factors)
+        topic, other = self.analyze(self.saved, "negative")["categories"]
+        self.assertEqual(topic["subcategories"][1]["indices"], [0])
+        self.assertEqual(other["name"], "__unmatched__")
+        self.assertEqual(other["subcategories"][0]["indices"], [1])
+        for bad in (
+            {"factors": factors, "labels": []},
+            {"factors": factors, "rows": [[0, 2], [1, 0]]},
+            {"factors": [[0, "Permission denied", 3], factors[1]]},
+            {"factors": [[0, "Permission denied", False], factors[1]]},
+        ):
+            self.post.return_value.json.return_value = _result(**bad)
+            with self.assertRaises(InsightAnalysisError):
+                self.analyze(self.saved, "negative")
+
+    def test_only_scheduled_directional_updates_can_append_labels(self):
+        self.samples = [dict(s, observation="Reading timed out") for s in self.samples]
+        for group in self.saved[0]["subcategories"]:
+            group["action"] = "Check the log"
+        self.post.return_value.json.return_value = _result(
+            factors=[[0, "No link", 3], [1, "Read timeout", 2]],
+            additions=[_label(3, "Unavailable", action="Reconnect")],
+        )
+        for direction in ("negative", "positive"):
+            with self.assertRaises(InsightAnalysisError):
+                self.analyze(self.saved, direction)
+            result = self.analyze(self.saved, direction, continuous=True)
+            example = self.request_example()
+            self.assertEqual(len(example["additions"]), 1)
+            self.assertEqual(example["additions"][0]["label"], 3)
+            self.assertIn(3, [r[-1] for r in example["factors"]])
+            spec = self.post.call_args.kwargs["json"]["spec"]
+            self.assertNotIn("decide which patterns matter", spec["prompt"])
+            groups = result["categories"][0]["subcategories"]
+            self.assertEqual(groups[2]["indices"], [0])
+            self.assertEqual(groups[1]["indices"], [1])
+            self.assertEqual(len(self.saved[0]["subcategories"]), 2)
+        with self.assertRaises(InsightAnalysisError):
+            self.analyze(self.saved, "usage", continuous=True)
+
+    def test_new_rules_are_bound_to_members_and_identical_definitions_share_a_group(
+        self,
+    ):
+        self.samples = [
+            {"input": x, "output": "ok", "observation": "ok"}
+            for x in ("New rule", "Existing rule", "Another variant")
+        ]
+        saved = self.saved
+        for child in saved[0]["subcategories"]:
+            child["action"] = "Original"
+        rule = {
+            "topic": "Deployment",
+            "description": "New scope",
+            "subtopic": "Third",
+            "action": "Verify",
+        }
+        rows = [[0, "New", rule], [1, "Known", 2], [2, "Same as first", dict(rule)]]
+        self.post.return_value.json.return_value = _result(factors=rows)
+        for direction in ("negative", "positive"):
+            report = self.analyze(saved, direction, continuous=True)
+            example = self.request_example()
+            self.assertEqual(set(example), {"factors"})
+            self.assertEqual(set(example["factors"][1][-1]), set(rule))
+            groups = report["categories"][0]["subcategories"]
+            self.assertEqual([g["indices"] for g in groups], [[], [1], [0, 2]])
+            self.assertEqual(
+                [g["action"] for g in groups], ["Original"] * 2 + ["Verify"]
+            )
+            self.assertEqual(groups[-1]["description"], "New scope")
+            with self.assertRaises(InsightAnalysisError):
+                self.analyze(saved, direction)
+        for values in (
+            [3, 1, rule],
+            [rule, 2, rule | {"action": "Different"}],
+            [rule | {"label": True}, 1, 2],
+            [rule | {"label": 3}, 1, 2],
+            [rule | {"indices": []}, 1, 2],
+            [rule, 1, 3],
+            [rule, 1, 1.0],
+            [rule, 1, True],
+        ):
+            with self.subTest(values=values), self.assertRaises(InsightAnalysisError):
+                self.post.return_value.json.return_value = _result(
+                    factors=[[i, "Rule", value] for i, value in enumerate(values)]
+                )
+                self.analyze(saved, "positive", continuous=True)
+        self.assertEqual(len(saved[0]["subcategories"]), 2)
+
+    def test_only_the_selected_scope_can_be_echoed_as_a_long_cue(self):
+        self.samples = [dict(s, observation="Evidence") for s in self.samples] + [
+            dict(self.samples[0], observation="Evidence")
+        ]
+        for child in self.saved[0]["subcategories"]:
+            child["action"] = "Check"
+        long = "Inspect request conditions. " * 4
+        self.saved[0]["subcategories"][0]["description"] = long.strip()
+
+        def analyze(cue, label):
+            self.post.return_value.json.return_value = _result(
+                factors=[[0, cue, label], [1, "Other", 2], [2, "Other", 2]]
+            )
+            return self.analyze(self.saved, "positive", continuous=True)
+
+        groups = analyze(long.strip(), 1)["categories"][0]["subcategories"]
+        self.assertEqual(groups[0]["indices"], [0])
+        for cue, label in [(long.strip(), 2), (long.strip(), 0), (long + "unseen", 1)]:
+            with self.assertRaises(InsightAnalysisError):
+                analyze(cue, label)
+
+    def test_full_taxonomy_prompt_never_demonstrates_an_invalid_extension(self):
+        self.samples = [dict(s, observation="New error") for s in self.samples]
+        for size in (1, 3):
+            topics = []
+            for i in range(10):
+                parent = _topic(*[(f"Group {i}-{j}", []) for j in range(size)])
+                parent["name"] = f"Private subject {i}"
+                for child in parent["subcategories"]:
+                    child["action"] = "Verify"
+                topics.append(parent)
+            self.post.return_value.json.return_value = _result(assignments=[0, 1])
+            self.analyze(topics, "negative", continuous=True)
+            example = self.request_example()
+            self.assertFalse(example["additions"])
+            spec = self.post.call_args.kwargs["json"]["spec"]
+            self.assertNotIn("Private subject", spec["system_prompt"])
+            if size == 3:
+                self.assertNotIn("starting at 31", spec["system_prompt"])
+
+    def test_general_usage_cannot_mix_saved_assignments_and_additions(self):
+        self.post.return_value.json.return_value = _result(
+            assignments=[1, 2], additions=[]
+        )
+        with self.assertRaises(InsightAnalysisError):
+            self.analyze(self.saved, continuous=True)
 
     def test_usage_rows_group_sparse_label_ids_without_dropping_duplicate_inputs(self):
         self.samples *= 20
@@ -286,7 +543,8 @@ class InsightAnalysisTests(SimpleTestCase):
                 self.assertEqual(
                     self.batch()["categories"], [_label(1, "Linux"), _label(2, "Mac")]
                 )
-                self.assertEqual(set(self.request_example()), {"rows"})
+                field = "rows" if direction == "usage" else "factors"
+                self.assertEqual(set(self.request_example()), {field})
 
     def test_assessments_reject_unknown_states_and_old_combined_codes(self):
         for state in (

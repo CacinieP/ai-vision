@@ -9,6 +9,7 @@ from .insight_analysis import (
     UNMATCHED,
     InsightAnalysisError,
     _comparable,
+    _excerpt,
     contrasts,
 )
 
@@ -45,23 +46,38 @@ def _terms(samples, unit):
     return {text[i : i + 3] for i in range(max(1, len(text) - 2))}
 
 
-def _representatives(samples, units):
+def _similarity(left, right):
+    return len(left & right) / len(left | right)
+
+
+def _representatives(samples, units, room, *, balance):
     """Reserve temporal coverage, then fill unused slots with novel templates."""
+    if balance:
+        samples = [_excerpt(i, sample) for i, sample in enumerate(samples)]
     terms = [_terms(samples, unit) for unit in units]
     seen, chosen = set(), set()
-    room = MODEL_BATCH_SIZE
+    overlap = [0.0] * len(units)
 
     def score(i):
-        return (len(terms[i] - seen) / len(terms[i]), len(units[i]), -i)
+        novelty = len(terms[i] - seen) / len(terms[i])
+        return (-overlap[i], novelty, len(units[i]), -i)
 
-    # A contrast takes two slots. Leave room for one from every time slice.
-    slices = MODEL_BATCH_SIZE // 2
-    for i in range(slices):
-        start, end = i * len(units) // slices, (i + 1) * len(units) // slices
-        best = max(range(start, end), key=score)
+    def select(best):
         chosen.add(best)
         seen.update(terms[best])
-        room -= len(units[best])
+        if balance:
+            # A frequent template can otherwise occupy every spare slot once
+            # all trigrams are seen. Discount incidental overlap by squaring.
+            for i, candidate in enumerate(terms):
+                if i not in chosen:
+                    overlap[i] += _similarity(candidate, terms[best]) ** 2
+        return len(units[best])
+
+    # A contrast takes two slots. Leave room for one from every time slice.
+    slices = room // 2
+    for i in range(slices):
+        start, end = i * len(units) // slices, (i + 1) * len(units) // slices
+        room -= select(max(range(start, end), key=score))
     while room:
         available = (
             i for i, u in enumerate(units) if i not in chosen and len(u) <= room
@@ -69,27 +85,31 @@ def _representatives(samples, units):
         best = max(available, key=score, default=None)
         if best is None:
             break
-        chosen.add(best)
-        seen.update(terms[best])
-        room -= len(units[best])
+        room -= select(best)
     return chosen
 
 
-def batches(samples, discover):
+def batches(samples, discover, *, compact=False, balance=False):
     if len(samples) <= MODEL_BATCH_SIZE:
         if samples:
             yield samples
         return
     units = _units(samples)
+    limit = MODEL_BATCH_SIZE
     if discover:
-        initial = _representatives(samples, units)
+        if compact:
+            # Move spare capacity from the last batch to the expensive step
+            # that has to both discover and assign. Keep even capacity for pairs.
+            spare = -len(samples) % MODEL_BATCH_SIZE
+            limit -= min(MODEL_BATCH_SIZE // 2, spare) // 2 * 2
+        initial = _representatives(samples, units, limit, balance=balance)
         units = sorted(enumerate(units), key=lambda item: item[0] not in initial)
         units = [unit for _, unit in units]
     # Swap in a singleton at an odd boundary. When just pairs remain, a
     # short odd batch still fits in ceil(n / 40) because 40 is even.
     batch = []
     for i, unit in enumerate(units):
-        if len(batch) == MODEL_BATCH_SIZE - 1 and len(unit) == 2:
+        if len(batch) == limit - 1 and len(unit) == 2:
             for j in range(i + 1, len(units)):
                 if len(units[j]) == 1:
                     units[i], units[j] = units[j], unit
@@ -98,13 +118,41 @@ def batches(samples, discover):
             else:
                 yield batch
                 batch = []
+                limit = MODEL_BATCH_SIZE
         for index in unit:
             batch.append(samples[index])
-            if len(batch) == MODEL_BATCH_SIZE:
+            if len(batch) == limit:
                 yield batch
                 batch = []
+                limit = MODEL_BATCH_SIZE
     if batch:
         yield batch
+
+
+def order_related(batch):
+    """Present related excerpts together without inferring a single assignment."""
+    if len(batch) < 3:
+        return batch
+    # Preserve contrast pairs and the selected discovery cohort. Only compare
+    # visible text within this bounded call, never across windows or batches.
+    visible = [_excerpt(i, sample) for i, sample in enumerate(batch)]
+    units = _units(batch)
+    terms = [_terms(visible, unit) for unit in units]
+    remaining = list(range(len(units)))
+    ordered = []
+    current = 0
+    while remaining:
+        remaining.remove(current)
+        ordered.extend(batch[i] for i in units[current])
+        if remaining:
+            anchor = terms[current]
+            # Equal similarities keep the original order. Numeric masking
+            # affects proximity only; every row keeps its actual values.
+            current = max(
+                remaining,
+                key=lambda i: _similarity(anchor, terms[i]),
+            )
+    return ordered
 
 
 def link_comparisons(samples, evidence):

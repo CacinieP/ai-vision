@@ -18,6 +18,7 @@ from .diagnosis_authorization import authorize_diagnosis_agent
 from .insight_analysis import (
     EXCERPT_LENGTH,
     MODEL_BATCH_SIZE,
+    UNMATCHED,
     InsightAnalysisError,
     analyze_traces,
     assess_tasks,
@@ -26,6 +27,7 @@ from .insight_cohort import (
     assessment_batches,
     audit,
     contrasts,
+    order_related,
 )
 from .insight_cohort import (
     batches as _batches,
@@ -40,6 +42,7 @@ from .insight_execution import (
     interrupt_running,
     observe,
 )
+from .insight_practices import consolidate
 from .insight_source import InsightSourceError, sample_traces
 from .trace_deletion import (
     TraceDeletionError,
@@ -194,6 +197,7 @@ class AnalysisWindow:
     rechecking: bool = False
     targets: list = field(default_factory=list)
     labels: dict = field(default_factory=dict)
+    incremental: bool = False
 
     def renew(self, *, checkpoint=False):
         # Fence every additional model call and tool read, including comparisons.
@@ -310,6 +314,12 @@ class AnalysisWindow:
 
     def stratify(self):
         with observe(self.trace, "stratify", {}) as attrs:
+            # Only a taxonomy published by an earlier window may grow.
+            self.incremental = bool(
+                self.job.interval_minutes
+                and self.job.categories
+                and self.job.direction != Insight.Direction.USAGE
+            )
             self.batches = list(
                 _batches(
                     (
@@ -318,8 +328,15 @@ class AnalysisWindow:
                         else self.targets
                     ),
                     discover=not self.job.categories,
+                    compact=self.job.direction != Insight.Direction.USAGE,
+                    balance=self.job.direction == Insight.Direction.POSITIVE,
                 )
             )
+            if self.job.direction != Insight.Direction.USAGE:
+                start = 0 if self.job.categories else 1
+                self.batches[start:] = [
+                    order_related(batch) for batch in self.batches[start:]
+                ]
             attrs["insight.batch_count"] = len(self.batches)
             attrs["insight.contrast_count"] = sum(1 for _ in contrasts(self.samples))
 
@@ -336,6 +353,8 @@ class AnalysisWindow:
                 direction=job.direction,
                 samples=batch,
                 categories=job.categories or None,
+                continuous=self.incremental
+                or bool(job.interval_minutes and not job.categories),
                 execution_trace=trace,
             )
             for topic in result["categories"]:
@@ -345,7 +364,7 @@ class AnalysisWindow:
                             topic["name"],
                             group["name"],
                         )
-            if not job.categories:
+            if not job.categories or self.incremental:
                 # Membership only belongs to this batch. Never persist its indices
                 # or mutate the validated model result when freezing the taxonomy.
                 job.categories = [
@@ -357,6 +376,7 @@ class AnalysisWindow:
                         ],
                     }
                     for topic in result["categories"]
+                    if topic["name"] != UNMATCHED
                 ]
             job.summary = (
                 result["summary"] if len(self.samples) <= MODEL_BATCH_SIZE else ""
@@ -365,6 +385,7 @@ class AnalysisWindow:
     def aggregate(self):
         job = self.job
         with observe(self.trace, "aggregate", {}) as attrs:
+            attrs["insight.merged_count"] = consolidate(self)
             self.evidence = _build_evidence(
                 job, self.samples, self.keys, self.decisions, self.labels
             )

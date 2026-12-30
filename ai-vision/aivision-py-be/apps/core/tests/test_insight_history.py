@@ -82,13 +82,25 @@ class CalendarReviewTests(TestCase):
                 self.assertEqual(report["state"], "complete", report["error"])
                 target_count = sum(r["outcome"] == target for r in expected.values())
                 judgments = (len(expected) + 39) // 40 if direction == "negative" else 0
-                self.assertEqual(
-                    model.post.call_count, judgments + (target_count + 39) // 40
+                groups = (target_count + 39) // 40
+                extra = int(
+                    direction == "positive"
+                    and 1 < groups
+                    and groups + 1 < (len(expected) + 39) // 40
                 )
+                self.assertEqual(model.post.call_count, judgments + groups + extra)
+                if extra:
+                    payload = model.post.call_args.kwargs["json"]["test_input"][
+                        "spans"
+                    ][0]["batch"]
+                    self.assertEqual(set(payload), {"practices"})
                 self.assertEqual(
                     sum(
-                        "direction"
-                        not in c.kwargs["json"]["test_input"]["spans"][0]["batch"]
+                        "samples"
+                        in (
+                            batch := c.kwargs["json"]["test_input"]["spans"][0]["batch"]
+                        )
+                        and "direction" not in batch
                         for c in model.post.call_args_list
                     ),
                     judgments,

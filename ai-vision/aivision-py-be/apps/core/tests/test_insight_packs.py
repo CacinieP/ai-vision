@@ -27,6 +27,16 @@ TARGET = {"negative": "problem", "positive": "success"}
 
 def annotated_trial(batch, answers):
     """Look up the actual excerpts in sample order, without exporting labels to the model."""
+    if "practices" in batch:
+        return response_for(
+            {
+                "rules": [
+                    [i, "Separate", i + 1] for i in range(len(batch["practices"]))
+                ],
+                "merges": [],
+            },
+            "No duplicates",
+        )
     by_text = {(row["request"], row["reply"]): row for row in answers.values()}
     rows = [by_text[s["input"], s["output"]] for s in batch["samples"]]
     if "direction" not in batch:

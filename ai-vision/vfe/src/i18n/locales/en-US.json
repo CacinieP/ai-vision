@@ -177,7 +177,7 @@
     "batch": "Batch report",
     "batchHelp": "Analyze a sample from the selected period once.",
     "continuous": "Continuous analysis",
-    "liveHelp": "Periodically assign new samples to existing topics.",
+    "liveHelp": "Analyze new traces periodically and keep previous classifications.",
     "question": "Analysis question",
     "initialWindow": "Initial period",
     "window": "Time range",

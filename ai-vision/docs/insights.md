@@ -56,9 +56,10 @@ the provider can still incur charges.
   leaves the last successful cursor and results intact.
 - Task assessment sends the selected Space model only numbered input and
   output excerpts (up to 240 characters each) and their truncation flags.
-  Topic inference receives the question, target previews, error indicators,
-  any observations and saved labels. The worker reads visible message
-  bodies before excerpting and excludes internal reasoning, tool arguments
+  Topic inference receives the question, target previews, any observations
+  and saved labels. Only problem and usage grouping receive root error
+  indicators. The worker reads visible message bodies before excerpting
+  and excludes internal reasoning, tool arguments
   and unrecognized structured blocks. A masked request or reply with no
   visible content yields an unknown outcome and no inferred explanation.
   Common secrets and identifiers are
@@ -69,7 +70,9 @@ the provider can still incur charges.
 - The [analysis service](../aivision-py-be/apps/core/services/insight_analysis.py)
   validates one assignment per target. The first batch with targets builds
   up to ten topics and thirty subtopics. Later batches reuse the saved labels
-  and actions. New patterns use a reserved `__unmatched__` bucket. A new
+  and actions. Later windows of a continuous outcome report can append
+  new rules within the same limits. Uncertain or unrepresentable patterns
+  use a reserved `__unmatched__` bucket. A new
   analysis can discover a different set of topics while preserving the old
   report. A single model batch can supply a summary. For a larger window
   the UI computes the overview from classified evidence across batches.
@@ -111,7 +114,7 @@ flowchart TD
   stratify -.->|Saved labels| classify[Save new judgments and assign topics]
   discover -.->|More batches and labels ready| classify
   classify -.->|More batches| classify
-  discover -.->|Last batch| aggregate[Audit every Trace and assignment]
+  discover -.->|Last batch| aggregate[Check eligible practices and audit assignments]
   classify -.->|Last batch| aggregate
   aggregate --> pair[Link opposite outcomes]
   pair -.->|Off or no candidate| __end__
@@ -126,15 +129,16 @@ flowchart TD
 
 One Space model connection runs the whole analysis by default. For positive
 or negative reports, the [creation form](../vfe/src/features/insights/AnalysisDialog.tsx)
-also lets the user choose a judgment model. It decides whether the task
-was completed. If the user enables an investigation, it also reviews the
-selected evidence. Selecting a second model never enables investigation
+also lets the user choose a judgment model. The `assess` connection handles
+task decisions and, for eligible positive reports, checks whether provisional
+groups describe the same practice. The latter can run even when all task
+decisions were reused. Selecting a second model never enables investigation
 or execution recording. Usage reports need only the main model.
 
 | Selection | LangGraph calls | Example |
 | --- | --- | --- |
-| Main model | Discover topics, assign labels and select a case for review. Also judge tasks and review evidence when there is no separate judgment model. | GPT-4.1 mini |
-| Optional judgment model | Judge task completion and review evidence when requested. | GPT-4.1 |
+| Main model | Discover topics, assign labels and select a case for review. Also handle judgment model calls by default. | GPT-4.1 mini |
+| Optional judgment model | Judge task completion, compare eligible practices and review evidence when requested. | GPT-4.1 |
 
 Model names are examples. The API accepts Space connection IDs only.
 The form omits `node_model_connections` for a single model. With a
@@ -162,7 +166,7 @@ keeps its configuration. Copies require fresh consent for investigation and
 execution recording.
 
 Use connections approved for the data each model receives. An unavailable
-connection fails the window. The worker never silently switches providers.
+connection fails a required step. The worker never silently switches providers.
 Recorded model spans identify the connection used for each call. Changing
 only the main model preserves shared judgments when the separate judgment
 connection stays the same.
@@ -246,16 +250,93 @@ decision key excludes judgments made with the previous contract from reuse.
 Existing reports remain readable. Changing direction or grouping still
 reuses matching v8 decisions.
 
-The local `focus` step selects only targets. Discovery and fixed classification
+The local `focus` step selects only targets. Discovery and classification
 receive the selected samples and their short observations. They can assign
 topics and describe hypotheses, but cannot revise the outcomes or reasons.
 Usage analysis skips judgment and includes every usable sample. The model
-returns an index and label per selected sample. Only fixed classification
+returns an index and label per selected sample. Only classification
 permits label 0 for an unmatched target. The worker joins labels by index,
 then joins target membership to the full population by Trace ID.
 Validation covers order, membership, uniqueness and coverage, including
 non-targets. A failed validation aborts publication. Factual errors still
 require review.
+
+For problem reports the discovery model first lists each observable
+discrepancy in input order. It gives two cases the same subtopic when the
+same specific correction would address both. A broad symptom can have
+several subtopics. The question sets the emphasis, but every selected
+problem needs a label. Above 30 distinct discrepancies the prompt asks
+for the most specific shared check and an unverified cause. The worker
+still rejects oversized taxonomies and missing indices.
+
+For successful results, the model identifies a specific observable
+practice or satisfied constraint before choosing a label. The root error
+flag is omitted from this step so that an error followed by a successful
+recovery does not suggest a failure category. Source status remains
+available in the report. The model must not infer unseen internal steps.
+
+Both directional model responses use `factors` rows of
+`[index, discrepancy or practice, label]`. Discovery also requires `labels`.
+Classification compares the rule with the existing subtopic scopes and can
+abstain. The worker validates each short rule as nonempty
+text of at most 80 characters, then discards it. The report and decision
+cache keep the original task observation. Existing two-column `rows` and
+validated legacy partitions remain supported. Mixing formats is invalid.
+Usage analysis keeps the two-column format.
+
+### Comparing successful practices
+
+Before publication, `aggregate` can [compare provisional practices](../aivision-py-be/apps/core/services/insight_practices.py)
+when a positive report discovers a new taxonomy, has at least two target
+batches and two subtopics, and has room for two more requests. This check
+runs automatically within the window budget, independently of `investigate`.
+The effective `assess` model receives only numbered, heuristically masked
+subtopic scopes and suggested verification actions. The payload excludes
+the report question, Trace excerpts, group membership and task decisions.
+
+If the first pass proposes a merge, the worker repeats the check in
+reverse order. Both passes must pair the same two groups. Within each pass,
+the two groups must have identical method descriptions. IDs and names
+can differ between passes. Confirmed pairs receive a shared label and action.
+Siblings keep their parent. The merged scope includes the original checks.
+The worker skips a merge if these checks would be truncated, and rejects
+a proposal that would increase the number of parents.
+An unusable response or failed optional model request leaves the original
+groups intact. Claim and permission checks remain mandatory before each call.
+
+### Incremental topic assignment
+
+Only a continuous problem or success report with a previously published
+taxonomy can append subtopics. The model compares the underlying rule
+across different examples, including rare cases, in the existing
+`classify` call. The report question provides context. Each excerpt's
+own request defines what was required. The first window still discovers
+once and classifies any remaining batches against that snapshot.
+
+In a batch of three or more targets, each `factors` row contains
+`[index, short rule, match]`. A match can be an
+existing integer ID, an inline object with `topic`, `description`, `subtopic`
+and `action` for a distinct new rule, or 0 for ambiguity or lack of capacity.
+Identical definitions share a label. A full set of ten parent topics can
+still accept new subtopics under existing parents until the total reaches 30.
+
+When the model echoes the selected group's entire scope verbatim, the worker
+uses that group's validated name for the transient cue. Other cues keep the
+80-character limit. No new text is accepted as a scope by this substitution.
+
+Single targets and pairs keep the `factors` plus `additions` contract.
+They cannot interleave a repeated new rule with a saved one. The worker
+also accepts this format on larger updates for backwards compatibility.
+New IDs must follow the saved IDs consecutively and each must be used.
+IDs belong to one request. The worker binds them to the original groups
+before appending new siblings. The next batch receives a freshly numbered
+list. Existing names, descriptions, actions and historical Trace assignments
+remain unchanged. The worker publishes the
+extended taxonomy with the new evidence and cursor in one transaction.
+Invalid additions abort the window. The unmatched bucket is never saved
+as a label. Existing unmatched rows are not reclassified.
+
+### Optional case investigation
 
 For positive and negative reports, `investigate` enables one case review per
 nonempty window. It is independent of execution recording and defaults to
@@ -305,8 +386,9 @@ assessment, target selection, stratification, discovery or classification,
 outbound requests, validation, aggregation and publication. Reuse and focus
 show how many decisions were reused and how many targets were selected.
 Stratification gives the topic batch count and the number of distinct-reply
-contrasts in the sampled population. Aggregation gives the analyzed, unknown
-and unmatched counts. Pairing links opposite outcomes after judgment.
+contrasts in the sampled population. Aggregation records the analyzed, unknown
+and unmatched counts and the number of approved practice merges
+(`insight.merged_count`). Pairing links opposite outcomes after judgment.
 With review enabled, pairing, planning, evidence reads and review rounds
 are also visible. Empty checks skip the model. The counters in the history
 apply to a single check. A paused or superseded claim leaves an interrupted
@@ -382,7 +464,7 @@ bookmarks and rejects unavailable explicit sources.
   informed the distinction between an existing user problem, a recovered
   error and a failure to deliver. The [classifier](https://github.com/langfuse/langfuse/blob/9daae4bb4893b22f439e56bfd6fcc8858b2c077c/worker/src/features/topics/classifier.ts#L98-L182)
   can reject weak matches. Here the model can explicitly decline a match
-  against a frozen dictionary. A contrasting reply helps test a proposed
+  against the available labels. A contrasting reply helps test a proposed
   factor during review. Classification sees only the authorized previews.
 - [BERTopic representative selection](https://github.com/MaartenGr/BERTopic/blob/9036123c97aaa9a6cc4bec4a6db1a7caf9209df6/bertopic/_bertopic.py#L4266-L4308)
   informed diversity sampling. [HDBSCAN prediction](https://github.com/scikit-learn-contrib/hdbscan/blob/a70b7b7728159baa37a1200be5fb1ac8289cc284/hdbscan/prediction.py#L463-L493)
@@ -441,16 +523,37 @@ overflow or another invalid response fails the window without advancing the
 cursor. With recording enabled, validation reports the unresolved count and
 the extra assessment span is marked `insight.recheck`.
 
-The bound remains `ceil(M/40) + ceil(N/40)` for N eligible samples.
+For N eligible samples, the worker checks for two spare requests before
+comparing practices. Subtract the actual number of topic batches and any
+extra assessment batch from `ceil(N/40)`. A comparison consumes one request
+if it yields no proposals and two if it requires a reverse pass.
+The bound remains `ceil(M/40) + ceil(N/40)` for judgment and grouping.
 At 500 samples the maximum is 26, or 29 with optional review. Usage requires
 at most 13. These are per-attempt limits. Provider retries can add charges.
 For topic grouping the worker keeps same-request, distinct-reply contrasts
-in two-row units when both replies qualify. For discovery above 40 rows,
-it divides the time-ordered units into 20 contiguous slices, reserving
-room for one unit from each. It favors previously unseen character trigrams
-after normalizing numbers and fills spare slots by the same rule. These
-normalizations affect selection only. A singleton fills an odd gap if one
-is available. The worker classifies every selected target once per attempt,
+in two-row units when both replies qualify. For discovery above 40 targets
+it reserves one unit from each time slice. The slice count is half the
+first batch capacity. Within each slice, and when filling spare slots, it
+favors previously unseen character trigrams after normalizing numbers.
+A singleton fills an odd gap when available.
+
+For a new directional taxonomy, the worker moves up to 20 rows from discovery
+to spare capacity in the later batches. The first batch capacity stays
+even to keep pairs intact. For example, 90 targets need three calls of
+20, 40 and 30 rows. A full 80 targets still require two calls of 40.
+For positive discovery the worker discounts repeated templates using the
+sum of squared Jaccard similarities to already selected units. It uses
+only masked excerpt trigrams and keeps the time slices and paired units.
+Ties favor novelty and then larger units and earlier positions. A single
+batch still includes all targets.
+
+Within each directional classification batch the worker places related
+visible excerpts next to one another by trigram similarity. Numeric
+normalization only affects selection and ordering. It never determines
+the label or changes the values sent to the model. Every row receives
+an independent assignment, and report order is unchanged.
+
+The worker classifies every selected target once per attempt,
 reusing the discovered labels for later batches. Rare patterns can land
 in the unmatched group. A failed batch leaves the prior published result and
 cursor unchanged. Retrying repeats the window and can incur additional charges.
@@ -540,12 +643,23 @@ Usage analysis has no outcome score. Evaluate coverage and inspect topic
 names separately. Synthetic fixture replay tests integration and invariants.
 Real model calls are needed to measure prediction quality.
 
+The [seven-day fixture](../aivision-py-be/apps/core/tests/insight_multiday.py)
+selects 112 Traces in 56 success/problem pairs from the existing weekly exports
+for release, operations, creator and research. Replay `multiday_cases()`
+oldest first, preserving the previous day's labels and assignments.
+Each direction has seven reference rules on day one, two new rules on day
+two and one on day five. One rule returns on day seven after four absent
+days. Each direction has 156 same-rule pairs across the week. Check that
+prior rows remain unchanged and score both recurring and new rules. Keep
+the schedule and answer key out of the model inputs.
+
 From the backend directory, run the worker, API, source and deletion checks.
 
 ```sh
 export AIVISION_INSIGHT_AGENT="$(mktemp -d)"
 .venv/bin/python manage.py test apps.core.tests.test_insight_agent apps.core.tests.test_insight_evidence apps.core.tests.test_insight_pipeline apps.core.tests.test_insight_decisions apps.core.tests.test_insight_node_models apps.core.tests.test_insight_history
 .venv/bin/python manage.py test apps.core.tests.test_insight_benchmark apps.core.tests.test_insight_packs
+.venv/bin/python manage.py test apps.core.tests.test_insight_multiday apps.core.tests.test_insight_incremental apps.core.tests.test_insight_practices
 .venv/bin/python manage.py test apps.core.tests.test_insights apps.core.tests.test_insight_runs apps.core.tests.test_insight_scenarios apps.core.tests.test_insight_analysis apps.core.tests.test_insight_source apps.core.tests.test_insight_windows apps.core.tests.test_insight_visible_evidence apps.core.tests.test_run_insights apps.core.tests.test_serve_with_projector apps.core.tests.test_native_trace_deletion
 ```
 
@@ -562,3 +676,21 @@ For live acceptance, use a dedicated Space and approved model with synthetic
 Trace content. Verify first discovery, a later incremental window, pause and
 resume, model failure recovery, source links, and deletion. Compare labels
 against the source conversations before assessing their quality.
+
+For a grouping-only comparison, freeze the Trace IDs, observations and
+outcomes. Count pairs within each scenario. A reference match shares a
+known factor and a predicted match shares both topic and subtopic.
+Unmatched and missed targets form no predicted pairs. Report pair
+precision, recall and F1 alongside unmatched target counts. Inspect
+merged and split factors separately. For the same reports, break down
+requests and tokens by discovery, assignment and practice comparison.
+List retries and failed attempts separately. More detailed responses can use more tokens
+even when the request count stays constant.
+
+Repeat positive discovery on identical decisions. Compare co-assigned
+Trace pairs across runs so a label rename alone cannot change agreement.
+Check a continuous update twice, once after new discovery and once with
+a saved taxonomy. Measure how many recurring rules return to their old
+groups and how many novel rules receive distinct groups. The historical
+`novel_unmatched` statistic only counts abstentions. It cannot distinguish
+a useful addition from a forced assignment to an unrelated rule.

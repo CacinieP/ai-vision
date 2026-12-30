@@ -146,7 +146,7 @@ class InsightAgentTests(TestCase):
     def respond(self, *args, **kwargs):
         self.assertIs(get_tracing_context()["enabled"], False)
         batch = kwargs["json"]["test_input"]["spans"][0]["batch"]
-        if "samples" in batch:
+        if "samples" in batch or "practices" in batch:
             return annotated_trial(batch, self.expected)
         self.assertNotIn("trace_id", str(batch))
         self.assertNotIn("span_id", str(batch))
@@ -315,7 +315,15 @@ class InsightAgentTests(TestCase):
         targets = sum(row["outcome"] == "success" for row in self.expected.values())
         self.assertEqual(
             self.http.call_count,
-            (len(self.expected) + 39) // 40 + (targets + 39) // 40 + 2,
+            (len(self.expected) + 39) // 40 + (targets + 39) // 40 + 1 + 2,
+        )
+        self.assertEqual(
+            set(
+                self.http.call_args_list[-3].kwargs["json"]["test_input"]["spans"][0][
+                    "batch"
+                ]
+            ),
+            {"practices"},
         )
         self.assertFalse(self.job.runs.exists())
         self.assertEqual(

@@ -186,7 +186,7 @@ class InsightScenarioTests(TransactionTestCase):
                     "index": i,
                     "input": s["input"],
                     "output": s["output"],
-                    "is_error": s["is_error"],
+                    **({"is_error": s["is_error"]} if direction != "positive" else {}),
                     "truncated": s["truncated"],
                     "observation": "要求 → " + s["reason"],
                 }
@@ -236,6 +236,51 @@ class InsightScenarioTests(TransactionTestCase):
                 self.assertEqual(traces[12]["outcome"], "unknown")
                 self.assertTrue(traces[12]["truncated"])
         self.assertFalse(InsightRun.objects.exists())
+
+    def test_incremental_additions_publish_atomically_with_the_original_evidence(self):
+        self.create("negative", continuous=True)
+        first = self.process("negative")
+        self.clock.return_value = START + timedelta(hours=1)
+        decisions = [
+            {"outcome": r["outcome"], "reason": r["reason"]}
+            for r in SCENARIO["incremental"]
+        ]
+        n = sum(len(t["subcategories"]) for t in first["categories"])
+        rule = {
+            "label": n + 1,
+            "topic": "Permissions",
+            "description": "Stored access grant is no longer valid",
+            "subtopic": "Expired grant",
+            "action": "Check grant expiry",
+        }
+        fresh = trial_response("negative", [], True)
+        fresh["metrics"][0]["evidence"] = {
+            "factors": [[0, "Expired", n + 1], [1, "Timeout", 1]],
+            "additions": [rule],
+        }
+        bad = deepcopy(fresh)
+        bad["metrics"][0]["evidence"]["additions"][0]["label"] = 1
+        self.http.return_value.json.side_effect = [bad, fresh]
+        with patch(
+            "apps.core.services.insights.assess_tasks", return_value=decisions
+        ) as assess:
+            call_command("run_insights", once=True)
+            failed = self.client.get(self.detail).json()["data"]
+            self.assertEqual(failed["error"], "invalid_analysis")
+            for key in ("through_ms", "categories", "traces", "analyzed"):
+                self.assertEqual(failed[key], first[key])
+            self.client.patch(self.detail, {"action": "retry"}, format="json")
+            call_command("run_insights", once=True)
+            assess.assert_called_once()
+        updated = self.client.get(self.detail).json()["data"]
+        self.assertEqual(updated["state"], "active")
+        self.assertEqual(updated["traces"][4:], first["traces"])
+        self.assertEqual(updated["categories"][:-1], first["categories"])
+        self.assertNotIn("indices", str(updated["categories"]))
+        self.assertEqual(updated["categories"][-1]["name"], "Permissions")
+        targets = [r for r in updated["traces"][:4] if r["category"]]
+        self.assertEqual(targets[0]["subcategory"], "Expired grant")
+        self.assertEqual(targets[1]["category"], first["categories"][0]["name"])
 
     def test_continuous_keeps_existing_actions_and_separates_new_factors(self):
         for direction in TARGET:
