@@ -1,5 +1,7 @@
 # Agent 图标来源
 
+`loongsuite-logo.png` 来自 [LoongSuite JS 官方仓库](https://github.com/alibaba/loongsuite-js/blob/7a23a2e9f6ff3dfcdfffeb8c1e692fa5380df97f/docs/_assets/img/loongsuite-logo.png)，用于标识 LoongSuite。
+
 `minimax-code.png` 是 MiniMax Code Desktop 3.1.19 官方 macOS 安装包中 `MiniMax Code.app/Contents/Resources/icon.icns` 的原始 128 × 128 PNG，用于标识对应产品。
 
 下列带背景的 SVG 来自 [Lobe Icons](https://github.com/lobehub/lobe-icons/tree/a94750e3f5f8fc33757b839d85030e742284e43a/packages/static-svg/icons)，版本 `a94750e3f5f8fc33757b839d85030e742284e43a`。本项目仅为卡片显示添加背景和内边距；单色图标使用白色。

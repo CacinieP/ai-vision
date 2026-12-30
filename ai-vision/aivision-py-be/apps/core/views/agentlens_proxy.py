@@ -81,7 +81,7 @@ def _resolve_gt_dataset_spec(space, agent_uuid: str, user=None):
     if agent is None:
         return None
     try:
-        return build_default_dataset(space, user, agent.agent_product)
+        return build_default_dataset(space, user, agent.agent_product, agent=agent)
     except UnsupportedDataSourceError:
         raise
     except Exception as e:

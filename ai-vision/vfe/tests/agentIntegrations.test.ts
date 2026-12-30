@@ -32,11 +32,33 @@ const pluginCatalog = JSON.parse(
   key: string
   product: string
   name: string
+  icon?: string
+  integration?: Record<string, unknown>
   setup_mode?: string
   source_install?: boolean
   native_relay_onboarding?: { enabled: boolean }
   pilot?: { agent_id: string; platforms: string[] }
 }[]
+
+test("LoongSuite has its own market card and edit route without Langfuse", () => {
+  const plugin = pluginCatalog.find(item => item.product === "loongsuite")!
+  const entry = {
+    agent_product: plugin.product,
+    display_name: plugin.name,
+    icon: plugin.icon,
+    config_guide: { integration: plugin.integration, frameworks: [] },
+  }
+  const { integrations } = getAgentMarketGroups([entry])
+  assert.equal(integrations.length, 1)
+  const project = getIntegrationProjectIdentity({ agent_product: plugin.product, name: "Example" }, [entry])
+  assert.equal(project?.integration.displayName, "LoongSuite")
+  assert.equal(project?.integration.icon, "/assets/agents/loongsuite-logo.png")
+  assert.equal(project?.integration.onboardingPath, "/access/loongsuite-onboarding")
+  for (const [framework, label] of [["nodejs", "@loongsuite/otel-util-genai"], ["openai-go-v3", "OpenAI Go v3"]]) {
+    const restored = getIntegrationProjectIdentity({ agent_product: plugin.product, name: "Example", metadata: { framework } }, [entry])
+    assert.equal(restored?.framework, label)
+  }
+})
 
 test("Pilot Windows guides match the supported market entries in Pilot #806", () => {
   assert.deepEqual(

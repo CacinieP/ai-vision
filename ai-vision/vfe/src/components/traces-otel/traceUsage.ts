@@ -4,6 +4,7 @@ import {
   extractReportedSpanUsage,
   formatTokenCount,
   measurementNumber,
+  reportedReasoningTokens,
   type ReportedSpanUsage,
 } from "./spanUsage.ts"
 import type {
@@ -42,6 +43,7 @@ function canonicalUsageSummary(
   const usage = {
     inputTokens: measurementNumber(canonical.input),
     outputTokens: measurementNumber(canonical.output),
+    reasoningTokens: measurementNumber(canonical.reasoning),
     totalTokens: measurementNumber(canonical.total),
     cacheReadTokens: measurementNumber(canonical.cacheReadInput),
     cacheCreationTokens: measurementNumber(canonical.cacheWriteInput),
@@ -228,6 +230,7 @@ export function getLegacyTraceDetailUsageSummary(
       totalTokens,
       inputTokens: count("inputTokens"),
       outputTokens: count("outputTokens"),
+      reasoningTokens: count("reasoningTokens"),
       cacheReadTokens: count("cacheReadTokens"),
       cacheCreationTokens: count("cacheCreationTokens"),
     }),
@@ -268,6 +271,9 @@ export function getTraceListUsageSummary(
     outputTokens: measurementNumber(
       trace["attributes.gen_ai.usage.output_tokens"]
     ),
+    reasoningTokens: reportedReasoningTokens((key) =>
+      measurementNumber(trace[`attributes.${key}`])
+    ),
     cacheReadTokens: null,
     cacheCreationTokens: null,
   })
@@ -294,6 +300,7 @@ export function getSessionListUsageSummary(
     totalTokens: measurementNumber(session.total_tokens),
     inputTokens: measurementNumber(session.input_tokens),
     outputTokens: measurementNumber(session.output_tokens),
+    reasoningTokens: null,
     cacheReadTokens: null,
     cacheCreationTokens: null,
   })

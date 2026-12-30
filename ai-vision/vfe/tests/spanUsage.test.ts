@@ -9,12 +9,82 @@ import {
   formatTokenCount,
   spanModelName,
 } from "../src/components/traces-otel/spanUsage.ts"
+import {
+  getCanonicalTraceUsageSummary,
+  getLegacyTraceDetailUsageSummary,
+  getTraceListUsageSummary,
+} from "../src/components/traces-otel/traceUsage.ts"
 import { usageAttributes } from "../../agent-plugins/pi/observ-pi/src/provider-usage.ts"
 import type { OTelSpan } from "../src/components/traces-otel/types.ts"
 
 function span(id: string, attributes: Record<string, unknown>): OTelSpan {
   return { trace_id: "trace", span_id: id, name: id, attributes }
 }
+
+test("reasoning stays inside output across trace lists, details and rollups", () => {
+  for (const alias of [
+    "reasoning_tokens",
+    "reasoning.output_tokens",
+    "reasoning_output_tokens",
+    "output_reasoning_tokens",
+  ]) {
+    const key = `gen_ai.usage.${alias}`
+    const model = span("model", {
+      "gen_ai.operation.name": "chat",
+      "gen_ai.usage.input_tokens": 12,
+      "gen_ai.usage.output_tokens": 5,
+      [key]: "3",
+    })
+    const modelUsage = { total: 17, input: 12, output: 5, reasoning: 3 }
+    const tree = [{ spanId: "model", children: [] }]
+    const reported = computeReportedUsageRollups(
+      tree,
+      new Map([["model", model]])
+    )
+    for (const usage of [
+      reported.get("model")!,
+      getLegacyTraceDetailUsageSummary([model, model]),
+      getCanonicalTraceUsageSummary({ usage: modelUsage })!,
+      getTraceListUsageSummary({ trace_id: "trace", usage: modelUsage }),
+      getTraceListUsageSummary({
+        trace_id: "trace",
+        "attributes.gen_ai.usage.total_tokens": 17,
+        "attributes.gen_ai.usage.output_tokens": 5,
+        [`attributes.${key}`]: "3",
+      }),
+    ]) {
+      assert.equal(usage.reasoningTokens, 3, alias)
+      assert.equal(usage.outputTokens, 5, alias)
+      assert.equal(usage.totalTokens, 17, alias)
+    }
+  }
+})
+
+test("zero reasoning wins over aliases, missing or derived reasoning stays unknown", () => {
+  const attrs = {
+    "gen_ai.usage.reasoning_tokens": 0,
+    "gen_ai.usage.reasoning.output_tokens": 4,
+  }
+  assert.equal(extractReportedSpanUsage(attrs).reasoningTokens, 0)
+  assert.equal(extractReportedSpanUsage(attrs).totalTokens, null)
+  assert.equal(
+    extractReportedSpanUsage({
+      "gen_ai.usage.reasoning_tokens": 4,
+      "aivision.normalization.sources": {
+        "gen_ai.usage.reasoning_tokens": "legacy_derived",
+      },
+    }).reasoningTokens,
+    null
+  )
+  for (const reasoning of [null, 0]) {
+    const usage = getTraceListUsageSummary({
+      trace_id: "trace",
+      usage: { total: 17, reasoning },
+      "attributes.gen_ai.usage.reasoning_tokens": 4,
+    })
+    assert.equal(usage.reasoningTokens, reasoning)
+  }
+})
 
 test("container totals never double count children or turn explicit cache zero into a write", () => {
   const agent = span("agent", {
@@ -194,6 +264,7 @@ test("display usage does not reuse obsolete provenance-derived SDK measurements"
       totalTokens: null,
       cacheReadTokens: 3,
       cacheCreationTokens: null,
+      reasoningTokens: null,
     })
     assert.equal(JSON.stringify(attrs), before)
   }
@@ -299,6 +370,7 @@ test("display usage reads preserved inclusive SDK and OpenInference measurements
       totalTokens: 21758,
       cacheReadTokens: 8192,
       cacheCreationTokens: 0,
+      reasoningTokens: null,
     })
   }
   assert.deepEqual(
@@ -321,6 +393,7 @@ test("display usage reads preserved inclusive SDK and OpenInference measurements
       totalTokens: 0,
       cacheReadTokens: null,
       cacheCreationTokens: null,
+      reasoningTokens: null,
     }
   )
 })

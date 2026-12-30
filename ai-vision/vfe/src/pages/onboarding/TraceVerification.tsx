@@ -8,9 +8,11 @@ import type { useOnboardingTraceVerification } from "./useOnboarding"
 export function TraceVerification({
   verification,
   readOnly = false,
+  help,
 }: {
   verification: ReturnType<typeof useOnboardingTraceVerification>
   readOnly?: boolean
+  help?: string
 }) {
   const { t, i18n } = useTranslation()
   const report = verification.report
@@ -56,11 +58,12 @@ export function TraceVerification({
         {t("frameworkOnboarding.verifyTitle")}
       </h2>
       <p className="text-sm leading-6 text-muted-foreground">
-        {t(
-          readOnly
-            ? "pilotOnboarding.verifyHelp"
-            : "frameworkOnboarding.verifyHelp"
-        )}
+        {help ??
+          t(
+            readOnly
+              ? "pilotOnboarding.verifyHelp"
+              : "frameworkOnboarding.verifyHelp"
+          )}
       </p>
       <div className="flex max-w-3xl flex-wrap items-end gap-3">
         <label className="min-w-0 flex-1 space-y-1 text-sm">

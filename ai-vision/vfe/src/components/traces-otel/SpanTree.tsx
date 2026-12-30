@@ -248,6 +248,7 @@ function UsageBreakdownContent({
   const {
     inputTokens,
     outputTokens,
+    reasoningTokens,
     totalTokens,
     cacheReadTokens,
     cacheCreationTokens,
@@ -333,6 +334,17 @@ function UsageBreakdownContent({
           <span className="text-right font-mono whitespace-nowrap tabular-nums">
             {countText(outputTokens)}
           </span>
+          {reasoningTokens !== null && (
+            <>
+              <span className="min-w-0 pl-3 break-words text-muted-foreground">
+                {t("dashboard.reasoning")}
+              </span>
+              <span />
+              <span className="text-right font-mono whitespace-nowrap text-muted-foreground tabular-nums">
+                {formatTokenCount(reasoningTokens)}
+              </span>
+            </>
+          )}
           <span className="min-w-0 border-t pt-1 font-medium">
             {t(
               isSubtotal

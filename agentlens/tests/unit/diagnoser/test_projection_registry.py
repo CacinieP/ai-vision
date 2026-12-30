@@ -53,13 +53,14 @@ def test_builtin_inventory_is_complete_and_aliases_route_directly():
     assert builtin_scenarios_for("codefuse") == frozenset({"common", "coding"})
 
 
-def test_langfuse_sdk_uses_framework_facts_without_enabling_unknown_transports():
+@pytest.mark.parametrize("runtime", ["langfuse-sdk", "loongsuite"])
+def test_sdk_uses_framework_facts_without_enabling_unknown_transports(runtime):
     from agentlens.service.datasource.runtime import supports_specialist_runtime
 
-    projector = get_dedicated_projector(" langfuse-sdk ")
+    projector = get_dedicated_projector(f" {runtime} ")
     assert projector is get_dedicated_projector("langchain")
-    assert builtin_scenarios_for("langfuse-sdk") == frozenset({"common"})
-    assert supports_specialist_runtime("langfuse-sdk")
+    assert builtin_scenarios_for(runtime) == frozenset({"common"})
+    assert supports_specialist_runtime(runtime)
     for unknown in ("signoz", "custom-sdk", "legacy", "unknown"):
         assert get_dedicated_projector(unknown) is None
         assert not supports_specialist_runtime(unknown)

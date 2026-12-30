@@ -30,7 +30,9 @@ BUILTIN_PROJECTORS = (
         name="framework",
         projector_type=FrameworkProjector,
         canonical_runtime="langchain",
-        runtime_aliases=frozenset({"langgraph", "deepagents", "deep-agents", "langfuse-sdk"}),
+        runtime_aliases=frozenset(
+            {"langgraph", "deepagents", "deep-agents", "langfuse-sdk", "loongsuite"}
+        ),
         builtin_scenarios=frozenset({"common"}),
     ),
     ProjectorDefinition(

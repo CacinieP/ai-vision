@@ -70,6 +70,57 @@ const { getSpanTypeIcon } = load<
 >("components/traces-otel/SpanTree.tsx", modules)
 const icons = require("lucide-react")
 
+test("LoongSuite spans match the shared operation and usage contract", () => {
+  const { resolveSpanKind } = load<typeof import("../src/components/traces-otel/spanKind.ts")>(
+    "components/traces-otel/spanKind.ts", modules
+  )
+  const { extractReportedSpanUsage } = load<typeof import("../src/components/traces-otel/spanUsage.ts")>(
+    "components/traces-otel/spanUsage.ts", modules
+  )
+  const fixture = new URL("../../../tests/fixtures/loongsuite-v1.json", import.meta.url)
+  for (const entry of JSON.parse(readFileSync(fixture, "utf8"))) {
+    const node = span("chat example", undefined, 0, 10, entry.attributes)
+    assert.equal(resolveSpanKind(node), entry.kind.toLowerCase())
+    const usage = extractReportedSpanUsage(entry.attributes)
+    assert.equal(usage.inputTokens, entry.input ?? null)
+    assert.equal(usage.outputTokens, entry.output ?? null)
+    assert.equal(usage.totalTokens, entry.total)
+    assert.equal(usage.cacheReadTokens, entry.read)
+    assert.equal(usage.cacheCreationTokens, entry.write)
+    assert.equal(usage.reasoningTokens, entry.reasoning)
+  }
+})
+
+test("the compact trace breakdown nests reported reasoning under inclusive output", () => {
+  const cache = new Map(modules)
+  const container = ({ children }: { children: React.ReactNode }) => children
+  cache.set(resolve(sourceRoot, "components/ui/tooltip.tsx"), {
+    Tooltip: container,
+    TooltipContent: container,
+    TooltipTrigger: container,
+  })
+  const { CompactTraceUsage } = load<
+    typeof import("../src/components/traces-otel/CompactTraceUsage.tsx")
+  >("components/traces-otel/CompactTraceUsage.tsx", cache)
+  const { getTraceListUsageSummary } = load<
+    typeof import("../src/components/traces-otel/traceUsage.ts")
+  >("components/traces-otel/traceUsage.ts", cache)
+  for (const reasoning of [null, 0, 3]) {
+    const usage = getTraceListUsageSummary({
+      trace_id: "trace",
+      usage: { input: 12, output: 5, total: 17, reasoning },
+    })
+    const html = renderToStaticMarkup(createElement(CompactTraceUsage, { usage }))
+    const rows = new JSDOM(html).window.document.querySelectorAll("dl > div")
+    const counts = Array.from(rows, (row) => row.textContent)
+    assert.equal(counts[0], `${i18n.t("nativeSpanUsage.total")}17`)
+    assert.equal(counts[2], `${i18n.t("nativeSpanUsage.output")}5`)
+    const label = i18n.t("dashboard.reasoning")
+    if (reasoning === null) assert.ok(!counts.some((text) => text?.startsWith(label)))
+    else assert.equal(counts[3], `${label}${reasoning}`)
+  }
+})
+
 function span(
   id: string,
   parent?: string,

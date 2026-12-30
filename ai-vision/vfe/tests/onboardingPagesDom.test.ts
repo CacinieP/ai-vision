@@ -149,10 +149,11 @@ async function fixture(
     framework?: string | null
     credentialAccess?: "denied" | "quota"
   },
-  loongSuiteLocale?: "zh-CN" | "en-US"
+  loongSuiteLocale?: "zh-CN" | "en-US",
+  origin = "https://vision.example"
 ) {
   const dom = new JSDOM("<div id='root'></div>", {
-    url: "https://vision.example/access/onboarding",
+    url: `${origin}/access/onboarding`,
     pretendToBeVisual: true,
   })
   const originals = new Map<string, PropertyDescriptor | undefined>()
@@ -244,8 +245,8 @@ async function fixture(
     {
       id: 1,
       uuid: "project-a",
-      agent_name: product,
-      agent_product: product,
+      agent_name: loongSuiteLocale && editProject ? "loongsuite" : product,
+      agent_product: loongSuiteLocale && editProject ? "loongsuite" : product,
       name: "Project A",
       status: product === "Hermes" ? hermesStatus : 2,
       metadata: {
@@ -264,8 +265,8 @@ async function fixture(
     {
       id: 2,
       uuid: "project-b",
-      agent_name: product,
-      agent_product: product,
+      agent_name: loongSuiteLocale ? "loongsuite" : product,
+      agent_product: loongSuiteLocale ? "loongsuite" : product,
       name: "Project B",
       status: 1,
       metadata: {
@@ -603,48 +604,140 @@ async function fixture(
   }
 }
 
+for (const edit of [false, true]) {
+  test(`LoongSuite HTTP requires explicit consent before ${edit ? "editing credentials" : "showing the environment"}`, async () => {
+    const page = await fixture(
+      "langfuse", false, false, false, 2,
+      edit ? { framework: "nodejs" } : undefined, "en-US", "http://dev.example"
+    )
+    try {
+      if (!edit) await page.selectProject("Project B")
+      const content = () => page.document.body.textContent ?? ""
+      const endpoint = "http://dev.example/api/public/otel/v1/traces"
+      const reveal = page.text("agentAccess.viewProjectCredential")
+      const consent = page.document.querySelector<HTMLInputElement>('label input[type="checkbox"]')
+      assert.ok(consent)
+      assert.equal(consent.checked, false)
+      assert.ok(content().includes(page.text("loongsuite.httpWarning")))
+      assert.ok(!content().includes(endpoint))
+      if (edit) assert.equal(page.button(reveal).disabled, true)
+      assert.equal(page.requests.some(({ url }) => url.endsWith("/onboarding-credential")), false)
+      await act(async () => consent.click())
+      if (edit) await page.click(reveal)
+      await page.waitFor(() => content().includes(endpoint))
+      await act(async () => consent.click())
+      assert.ok(!content().includes(endpoint))
+      if (edit) assert.equal(page.button(reveal).disabled, true)
+    } finally {
+      await page.cleanup()
+    }
+  })
+}
+
 for (const locale of ["zh-CN", "en-US"] as const) {
   test(`LoongSuite ${locale} switches guides and copies the current example`, async () => {
     const page = await fixture("langfuse", false, false, false, 2, undefined, locale)
     try {
       await page.selectProject("Project B")
       const content = () => page.document.body.textContent ?? ""
+      assert.ok(content().includes("Project B"))
       const switchTab = async (label: string) => {
         const tab = page.button(label)
         await act(async () => {
           tab.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, button: 0 }))
         })
-        assert.equal(tab.getAttribute("aria-selected"), "true")
+        assert.equal(page.button(label).getAttribute("aria-selected"), "true")
       }
       assert.ok(content().includes(page.text("loongsuite.description")))
+      assert.ok(content().includes(page.text("loongsuite.not_verified")))
+      assert.ok(content().includes("LoongSuite Python 0.10.0"))
+      assert.ok(page.document.querySelector('a[href="https://github.com/bytedance/deer-flow"]'))
       assert.ok(!content().includes("loongsuite.description"))
+      assert.equal(page.document.querySelector("h1")?.textContent, page.text("loongsuite.title"))
+      const checkSetup = (category: string) => {
+        assert.ok(!content().includes(page.text("langfuseOnboarding.firstSetupTitle")))
+        assert.ok(content().includes(page.text("loongsuite.skipInstall")))
+        assert.equal(page.button(page.text(`loongsuite.${category}`)).getAttribute("aria-selected"), "true")
+      }
+      checkSetup("framework")
+      assert.ok(page.document.querySelector(`input[aria-label="${page.text("frameworkOnboarding.traceId")}"]`))
+      assert.equal(page.report(), null)
+      await switchTab(".env")
+      assert.ok(content().includes(". ./.env"))
+      await switchTab("Shell")
+      assert.ok(!content().includes(". ./.env"))
+      assert.match(content(), /OTEL_TRACES_EXPORTER/)
       for (const dark of [false, true]) {
         page.document.documentElement.classList.toggle("dark", dark)
         await page.click("LangChain")
         assert.match(content(), /loongsuite-instrumentation-langgraph/)
         await page.click("LangGraph")
+        await switchTab(page.text("frameworkOnboarding.existingCode"))
+        assert.doesNotMatch(content(), /StateGraph/)
+        await switchTab(page.text("frameworkOnboarding.completeExample"))
+        await page.click(page.text("frameworkOnboarding.downloadExample"))
+        assert.equal(page.downloads.at(-1)?.filename, "app.py")
         const copy = page.document.querySelector<HTMLButtonElement>(
-          `button[aria-label="${page.text("common.copy")} app.py"]`
+          `button[aria-label="${page.text("common.copy")} ${page.text("langfuseOnboarding.exampleTitle")}"]`
         )
         assert.ok(copy)
         await act(async () => copy.click())
         assert.match(page.copiedTexts.at(-1)!, /StateGraph/)
         await switchTab("Go")
+        checkSetup("framework")
         assert.match(content(), /otel go build/)
+        assert.ok(content().includes(page.text("loongsuite.goPrivacy")))
+        await switchTab(page.text("frameworkOnboarding.existingCode"))
+        await switchTab(page.text("loongsuite.modelSdk"))
+        await page.click("OpenAI Go v3")
+        assert.match(content(), /github.com\/openai\/openai-go\/v3/)
+        await page.click(page.text("common.showMore"))
+        await page.click("go-openai")
+        assert.match(content(), /go mod init/)
+        assert.ok(!content().includes(page.text("frameworkOnboarding.existingCode")))
+        await page.click(page.text("common.collapse"))
         await switchTab("Java")
+        checkSetup("manual")
         assert.match(content(), /GenAiTelemetryHandler/)
         await switchTab("TypeScript")
-        await page.click("OpenClaw")
-        assert.match(content(), /openclaw plugins install/)
-        await page.click("Claude Code")
-        assert.doesNotMatch(content(), /openclaw plugins install/)
+        checkSetup("manual")
+        assert.match(content(), /@loongsuite\/otel-util-genai@0\.1\.1/)
+        assert.match(content(), /node app\.mjs/)
+        assert.match(content(), /CAPTURE_MESSAGE_CONTENT=NO_CONTENT/)
+        assert.doesNotMatch(content(), /openclaw|Claude Code|collector\.yaml|GenAiTelemetryHandler/)
+        await page.click(page.text("frameworkOnboarding.downloadExample"))
+        assert.equal(page.downloads.at(-1)?.filename, "app.mjs")
         await switchTab("Python")
+        await switchTab(page.text("frameworkOnboarding.completeExample"))
+        await switchTab(page.text("loongsuite.tools"))
+        await page.click("MCP")
+        assert.match(content(), /OTEL_INSTRUMENTATION_MCP_CAPTURE_INPUT=false/)
+        await switchTab(page.text("loongsuite.framework"))
       }
     } finally {
       await page.cleanup()
     }
   })
 }
+
+test("LoongSuite restores the saved guide and updates it only on verification", async () => {
+  const page = await fixture("langfuse", false, false, false, 2, { framework: "nodejs" }, "en-US")
+  try {
+    assert.equal(page.button("TypeScript").getAttribute("aria-selected"), "true")
+    assert.match(page.document.body.textContent ?? "", /node app\.mjs/)
+    assert.doesNotMatch(page.document.body.textContent ?? "", /fixture-onboarding-key/)
+    await act(async () => {
+      page.button("Java").dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, button: 0 }))
+    })
+    assert.equal(page.requests.some(({ url }) => url.endsWith("/mark-connected")), false)
+    await page.enterTrace()
+    await page.click(page.text("frameworkOnboarding.verify"))
+    assert.deepEqual(page.detailRequests, [["space-a", traceId, { agentProduct: "loongsuite", agentUuid: "project-a", detail: "1" }]])
+    assert.deepEqual(page.requests.find(({ url }) => url.endsWith("/mark-connected"))?.body, { metadata: { framework: "java" } })
+  } finally {
+    await page.cleanup()
+  }
+})
 
 for (const [product, guide, framework] of [
   ["langfuse", "langfuseOnboarding", "langgraph"],

@@ -329,6 +329,21 @@
     "preview": true
   },
   {
+    "key": "loongsuite",
+    "product": "loongsuite",
+    "runtime": "loongsuite",
+    "name": "LoongSuite",
+    "icon": "/assets/agents/loongsuite-logo.png",
+    "setup_mode": "OTHER",
+    "make_default": false,
+    "integration": {
+      "kind": "observability_sdk",
+      "onboardingPath": "/access/loongsuite-onboarding",
+      "docsUrl": "https://github.com/alibaba/loongsuite-python",
+      "verifiedVersions": []
+    }
+  },
+  {
     "key": "langfuse",
     "product": "langfuse",
     "runtime": "langfuse-sdk",

@@ -114,6 +114,24 @@ class NativeTraceDeletionTests(SpaceKeyTestCase):
         )
         self.assertEqual(response.status_code, 403, response.content)
 
+    def test_loongsuite_deletion_grant_is_project_scoped(self):
+        kind = AgentTypeConfig.objects.create(
+            agent_name="loongsuite", agent_product="loongsuite", category="CUSTOM", setup_mode="OTHER",
+        )
+        projects = [
+            create_test_agent(space=self.space, agent_type=kind, agent_product="loongsuite", name=name, status=1)
+            for name in ("first", "second")
+        ]
+        self.agent = projects[0]
+        self.grant()
+        with patch("apps.core.views.langfuse_public.submit_native_trace_deletion", return_value="accepted") as submit:
+            for project, expected in zip(projects, (200, 403)):
+                self.authenticate(project)
+                response = self.client.delete(self.url, {"traceIds": [self.trace_id]}, format="json")
+                self.assertEqual(response.status_code, expected, response.content)
+        submit.assert_called_once()
+        self.assertEqual(submit.call_args.kwargs["agent"], projects[0])
+
     def test_disabled_key_is_checked_live(self):
         self.grant()
         SpaceKey.objects.filter(pk=self.key.pk).update(enabled=False)

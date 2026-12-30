@@ -73,6 +73,7 @@ export interface NativeTraceUsageEvidence {
         | "output"
         | "cacheReadInput"
         | "cacheWriteInput"
+        | "reasoning"
         | "unknownReason"
       >
     > & {

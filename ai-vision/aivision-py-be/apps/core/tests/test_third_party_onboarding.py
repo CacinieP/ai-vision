@@ -26,6 +26,7 @@ from apps.core.tests.helpers import (
     create_test_space_member,
 )
 from apps.core.trace_query.routing import get_trace_datasource
+from apps.core.views.agentlens_proxy import _resolve_gt_dataset_spec
 from apps.core.trace_query.signoz.provider import SignozTraceProvider
 from apps.core.trace_query.types import TraceListQuery
 
@@ -53,6 +54,20 @@ class ThirdPartyOnboardingTests(SpaceKeyTestCase):
             name="Codex",
             status=2,
         )
+
+    def test_loongsuite_framework_dataset_keeps_its_product_filter(self):
+        call_command("configure_third_party_agents", endpoint="http://query.test", stdout=StringIO())
+        team = Space.objects.create(name="framework", type=2, scope=1, creator=self.user)
+        kind = AgentTypeConfig.objects.get(agent_product="loongsuite")
+        projects = [
+            create_test_agent(space=team, agent_type=kind, agent_product="loongsuite", name=name, status=1)
+            for name in ("first", "second")
+        ]
+        dataset = _resolve_gt_dataset_spec(team, projects[1].uuid, user=self.user)
+        self.assertEqual(dataset["type"], "signoz")
+        self.assertEqual(dataset["spec"]["runtime_type"], "loongsuite")
+        self.assertEqual(dataset["spec"]["agent_product_filter"], "loongsuite")
+        self.assertEqual(dataset["spec"]["space_filter"], team.uuid)
 
     def test_pilot_release_errors_preserve_last_good_catalog_before_download(self):
         previous = {"version": "1.0.0", "sha256": "a" * 64, "definitions": {"kimi": {"id": "kimi"}}}
@@ -342,6 +357,8 @@ class ThirdPartyOnboardingTests(SpaceKeyTestCase):
             item["agent_product"]: item["config_guide"]
             for item in response.data["data"]
         }
+        self.assertEqual(guides["loongsuite"]["integration"]["onboardingPath"], "/access/loongsuite-onboarding")
+        self.assertEqual(guides["loongsuite"]["frameworks"], [])
         self.assertEqual(
             guides["langfuse"].get("integration"),
             {
@@ -412,14 +429,14 @@ class ThirdPartyOnboardingTests(SpaceKeyTestCase):
         pilots = {plugin["product"]: plugin["pilot"] for plugin in plugin_catalog() if plugin.get("pilot")}
         pilot_only = {plugin["product"] for plugin in plugin_catalog()
                       if plugin.get("pilot") and not (plugin.get("source") or plugin.get("native_relay_onboarding"))}
-        self.assertEqual(catalog.count(), 10 + len(pilot_only))
+        self.assertEqual(catalog.count(), 11 + len(pilot_only))
         self.assertEqual(
             DataSource.objects.filter(
                 agent_type__category="CUSTOM",
                 source_system="signoz",
                 enabled=1,
             ).count(),
-            3 * (10 + len(pilot_only)),
+            3 * (11 + len(pilot_only)),
         )
         self.agent.refresh_from_db()
         self.assertEqual(self.agent.status, 2)
@@ -428,7 +445,7 @@ class ThirdPartyOnboardingTests(SpaceKeyTestCase):
             guide = kind.config_guide
             if kind.agent_product in pilots:
                 self.assertEqual(guide["pilot"], pilots[kind.agent_product])
-            if kind.agent_product in pilot_only:
+            if kind.agent_product in pilot_only or kind.agent_product == "loongsuite":
                 self.assertEqual(kind.setup_mode, "OTHER")
                 route = DataSource.objects.get(
                     agent_type=kind, datasource_type="traces", source_system="signoz",

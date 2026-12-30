@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button"
 import { TraceVerification } from "@/pages/onboarding/TraceVerification"
 import { downloadOnboardingFile } from "@/pages/onboarding/download"
 import { FrameworkLanguageSelector } from "@/pages/onboarding/FrameworkLanguageSelector"
+import { FrameworkSetupChoices } from "./onboarding/FrameworkSetupChoices"
 import {
   availableLanguages,
   guideLanguage,
@@ -485,34 +486,13 @@ function LangfuseOnboardingGuide({
               {t("frameworkOnboarding.goScope")}
             </p>
           ) : (
-            <div className="grid gap-3 md:grid-cols-2">
-              <div className="rounded-xl border border-border bg-background p-4">
-                <h3 className="text-sm font-semibold text-foreground">
-                  {t("langfuseOnboarding.existingSdkTitle")}
-                </h3>
-                <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                  {t("langfuseOnboarding.existingSdkHelp")}
-                </p>
-                <Button
-                  type="button"
-                  variant={isExistingApplication ? "secondary" : "outline"}
-                  size="sm"
-                  className="mt-4 h-auto max-w-full whitespace-normal"
-                  aria-pressed={isExistingApplication}
-                  onClick={toggleExistingApplication}
-                >
-                  {t("langfuseOnboarding.existingApplication")}
-                </Button>
-              </div>
-              <div className="rounded-xl border border-border bg-background p-4">
-                <h3 className="text-sm font-semibold text-foreground">
-                  {t("langfuseOnboarding.firstSetupTitle")}
-                </h3>
-                <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                  {t("langfuseOnboarding.firstSetupHelp")}
-                </p>
-              </div>
-            </div>
+            <FrameworkSetupChoices
+              existing={isExistingApplication}
+              onToggle={toggleExistingApplication}
+              existingLabel={t("langfuseOnboarding.existingApplication")}
+              existingHelp={t("langfuseOnboarding.existingSdkHelp")}
+              firstHelp={t("langfuseOnboarding.firstSetupHelp")}
+            />
           )}
           <div className="space-y-2 text-sm leading-6 break-words text-muted-foreground">
             {!isGoFramework && (

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from agentlens.service.datasource.otel_mapper import (
     build_observation_level,
     build_observation_type,
@@ -25,6 +28,23 @@ def _row(**overrides):
     }
     base.update(overrides)
     return base
+
+
+def test_loongsuite_shared_semantics() -> None:
+    fixture = Path(__file__).resolve().parents[3] / "tests/fixtures/loongsuite-v1.json"
+    for case in json.loads(fixture.read_text()):
+        row = _row(**{f"attributes.{key}": value for key, value in case["attributes"].items()})
+        assert build_observation_type(row) == case["kind"]
+        usage = build_usage_details(row) or {}
+        assert usage.get("total") == case["total"]
+        assert usage.get("cache_read.input") == case["read"]
+        assert usage.get("cache_creation.input") == case["write"]
+        assert usage.get("reasoning") == case["reasoning"]
+        observation = map_span_row_to_observation(row)
+        trace = map_root_span_row_to_trace(row)
+        assert observation["promptTokens"] == trace["inputTokens"] == case.get("input")
+        assert observation["completionTokens"] == trace["outputTokens"] == case.get("output")
+        assert observation["totalTokens"] == trace["totalTokens"] == case["total"]
 
 
 def test_observation_type_from_langfuse_wins() -> None:

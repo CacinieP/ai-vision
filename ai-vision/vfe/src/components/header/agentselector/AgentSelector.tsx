@@ -19,7 +19,7 @@ import {
   isAgentDashboardPath,
 } from "@/agents/lib/agentDashboardRoute"
 import {
-  isLangfuseAgentProduct,
+  isMultiProjectProduct,
   resolveAgentDisplayName,
   resolveAgentInstanceDisplayName,
 } from "@/agents/lib/agent-display"
@@ -41,7 +41,7 @@ function getAgentValue(agent: Agent) {
 }
 
 function getAgentOptionValue(agent: Agent) {
-  return isLangfuseAgentProduct(agent.agent_product)
+  return isMultiProjectProduct(agent.agent_product)
     ? String(agent.uuid || "")
     : getAgentValue(agent)
 }

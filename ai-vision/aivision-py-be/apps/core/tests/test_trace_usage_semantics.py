@@ -1,10 +1,26 @@
 import json
 import unittest
+from pathlib import Path
 
+from apps.core.trace_query.semantics.observations import reported_observation_kinds
 from apps.core.trace_query.semantics.usage import aggregate_usage, normalize_usage
 
 
 class TraceUsageSemanticsTests(unittest.TestCase):
+    def test_loongsuite_shared_semantics(self):
+        fixture = Path(__file__).resolve().parents[5] / "tests/fixtures/loongsuite-v1.json"
+        for case in json.loads(fixture.read_text()):
+            with self.subTest(kind=case["kind"]):
+                attrs = case["attributes"]
+                self.assertEqual(reported_observation_kinds(attrs)[0], case["kind"])
+                usage = normalize_usage(attrs)
+                self.assertEqual(usage["input"], case.get("input"))
+                self.assertEqual(usage["output"], case.get("output"))
+                self.assertEqual(usage["total"], case["total"])
+                self.assertEqual(usage["cacheReadInput"], case["read"])
+                self.assertEqual(usage["cacheWriteInput"], case["write"])
+                self.assertEqual(usage["reasoning"], case["reasoning"])
+
     def test_native_missing_markers_do_not_turn_placeholders_into_measurements(self):
         for marker in (True, "true"):
             with self.subTest(marker=marker):

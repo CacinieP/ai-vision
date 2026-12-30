@@ -1,19 +1,28 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { collectorConfig, openClawConfig, pluginSetup } from "../src/pages/onboarding/loongsuiteNative.ts"
+import { buildSupportMatrix, environment, guides, install, onboardingGuides, supportMatrix } from "../src/pages/onboarding/loongsuite.ts"
 
-test("JS application plugins use a loopback receiver and leave project authorization to the collector", () => {
-  const entry = JSON.parse(openClawConfig).plugins.entries["opentelemetry-instrumentation-openclaw"]
-  const collector = collectorConfig("https://example.org")
-  assert.equal(entry.hooks.allowConversationAccess, false)
-  assert.equal(entry.config.headers, undefined)
-  assert.ok(collector.includes(`endpoint: ${new URL(entry.config.endpoint).host}`))
-  assert.ok(collector.includes("https://example.org/api/public/otel/v1/traces"))
-  assert.ok(collector.includes("${env:AIV_PROJECT_AUTH}"))
-  assert.match(pluginSetup("OpenClaw"), /openclaw plugins install/)
-  assert.doesNotMatch(pluginSetup("Claude Code"), /openclaw|AIV_PROJECT_AUTH/)
+test("recommendations require matching versions and acceptance evidence", () => {
+  const record = { version: "0.10.0", dependency: "langchain==1.7.0", evidence: "fixture-report" }
+  const status = (data: typeof record) => buildSupportMatrix({ langchain: data }).find(item => item.id === "langchain")?.status
+  assert.equal(status(record), "verified")
+  assert.equal(status({ ...record, version: "0.9.0" }), "not_verified")
+  assert.equal(status({ ...record, dependency: "langchain==1.6.0" }), "not_verified")
+  assert.equal(status({ ...record, evidence: " " }), "not_verified")
+  assert.equal(buildSupportMatrix({ "go-openai": {
+    version: "1.15.0", dependency: "github.com/sashabaranov/go-openai@v1.41.2", evidence: "example-only",
+  } }).find(item => item.id === "go-openai")?.status, "not_verified")
 })
-import { environment, guides, install } from "../src/pages/onboarding/loongsuite.ts"
+
+test("upstream alternatives link out instead of exposing setup commands", () => {
+  for (const [id, status] of [["deerflow", "alternative_path"], ["weaviate", "requires_adapter"]]) {
+    const entry = supportMatrix.find(item => item.id === id)
+    assert.equal(entry?.status, status)
+    assert.match(entry!.url, /^https:\/\//)
+    assert.ok(!onboardingGuides.some(item => item.id === id))
+    assert.equal(install(guides.find(item => item.id === id)!), null)
+  }
+})
 
 test("LangChain agents install both instrumentations exactly once", () => {
   for (const id of ["langchain", "local-agents", "langgraph", "deepagents"]) {
@@ -23,7 +32,7 @@ test("LangChain agents install both instrumentations exactly once", () => {
       const command = install(guide, complete)
       assert.ok(command)
       for (const plugin of ["langchain", "langgraph"]) {
-        const dependency = `loongsuite-instrumentation-${plugin}${complete ? "[instruments]" : ""}==0.9.0`
+        const dependency = `loongsuite-instrumentation-${plugin}${complete ? "[instruments]" : ""}==0.10.0`
         assert.equal(command.split(dependency).length, 2, `${id}: ${dependency}`)
       }
     }
@@ -41,24 +50,69 @@ test("OTLP headers select only the requested project and use HTTP protobuf", () 
   assert.ok(first.includes("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf"))
   assert.ok(first.includes("OTEL_METRICS_EXPORTER=none"))
   assert.ok(first.includes("CAPTURE_MESSAGE_CONTENT=false"))
+  assert.ok(first.includes("OTEL_INSTRUMENTATION_MCP_CAPTURE_INPUT=false"))
+  assert.ok(first.includes("ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false"))
+  assert.ok(first.includes("ADK_CAPTURE_MCP_HTTP_BODIES=false"))
+  const node = environment("https://example.org", "one", "test-only", "TypeScript")
+  assert.match(node, /CAPTURE_MESSAGE_CONTENT=NO_CONTENT/)
+  assert.doesNotMatch(node, /MCP_CAPTURE_INPUT/)
 })
 
 test("Go uses compile-time instrumentation, not Python, and unpublished packages are not suggested", () => {
   const commands = Object.fromEntries(guides.map(guide => [guide.id, install(guide)]))
   assert.match(commands.eino!, /^otel go build/)
-  assert.match(commands["openai-agents"], /subdirectory=util\/opentelemetry-util-genai/)
-  assert.match(commands["openai-agents"], /subdirectory=instrumentation-loongsuite\/loongsuite-instrumentation-openai-agents/)
+  assert.equal(commands["go-openai"], null)
   assert.match(commands.deepagents!, /loongsuite-instrumentation-langgraph/)
+})
+
+test("release-only Python integrations install only their verified wheel, not the whole archive", () => {
+  for (const [id, wheel] of Object.entries({
+    a2a: "a2a",
+    mem0: "mem0",
+    vertexai: "vertexai",
+    agno: "agno",
+    "llama-index": "llama_index",
+    mcp: "mcp",
+    openai: "openai_v2",
+    "openai-agents": "openai_agents",
+  })) {
+    const command = install(guides.find(item => item.id === id)!)!
+    assert.match(command, /hashlib.sha256\(data\).hexdigest\(\) != "[0-9a-f]{64}"/)
+    assert.deepEqual(command.match(/loongsuite_instrumentation_\w+-[\w.-]+\.whl/g), [
+      `loongsuite_instrumentation_${wheel}-0.10.0-py3-none-any.whl`,
+    ])
+    assert.doesNotMatch(command, /extractall|subdirectory=|loongsuite-bootstrap/)
+    if (id === "openai") assert.ok(command.includes("wrapt==1.17.3"))
+    if (id === "mem0") assert.ok(command.includes("MEM0_TELEMETRY=false"))
+  }
+})
+
+test("automatic MCP uses the supported SDK while manual MCP + RAG avoids duplicate spans", () => {
+  const mcp = guides.find(item => item.id === "mcp")!
+  const manual = guides.find(item => item.id === "mcp-workflow")!
+  assert.match(install(mcp, true)!, /mcp==1\.25\.0/)
+  assert.doesNotMatch(install(mcp)!, /mcp==/)
+  assert.doesNotMatch(install(manual, true)!, /loongsuite[_-]instrumentation[_-]mcp/)
 })
 
 test("ADK uses native tracing without registering a second model span", () => {
   const adk = guides.find(guide => guide.id === "google-adk")!
+  assert.match(adk.example!, /generate_content_async/)
+  assert.doesNotMatch(adk.example!, /before_model_callback/)
   for (const complete of [true, false]) {
     const command = install(adk, complete)!
     assert.doesNotMatch(command, /loongsuite-instrumentation-google-adk/)
     assert.match(command, /&& OTEL_PYTHON_DISABLED_INSTRUMENTATIONS=.*google-adk" loongsuite-instrument/)
   }
-  assert.ok(guides.every(guide => guide === adk || !install(guide)?.includes("OTEL_PYTHON_DISABLED_INSTRUMENTATIONS")))
+  assert.ok(guides.every(guide => guide === adk || !install(guide)?.includes('google-adk" loongsuite-instrument')))
+})
+
+test("Deep Agents registers its own LangChain and LangGraph hooks once", () => {
+  const deep = guides.find(guide => guide.id === "deepagents")!
+  assert.match(install(deep, true)!, /OTEL_PYTHON_DISABLED_INSTRUMENTATIONS=.*langchain,langgraph" loongsuite-instrument/)
+  for (const guide of guides.filter(guide => ["langchain", "langgraph"].includes(guide.id))) {
+    assert.doesNotMatch(install(guide)!, /OTEL_PYTHON_DISABLED_INSTRUMENTATIONS/)
+  }
 })
 
 test("custom Agents models attach measured usage to one generation", () => {
@@ -76,7 +130,7 @@ test("only standalone examples initialize modules or pin SDK versions", () => {
       assert.ok(command.includes(guide.dependency))
     }
     else assert.equal(install(guide, true), null)
-    if (guide.mode === "unavailable") assert.equal(existing, null)
+    if (guide.mode === "unavailable" || guide.mode === "exampleOnly") assert.equal(existing, null)
     else assert.ok(existing)
     assert.doesNotMatch(existing ?? "", /go mod init|go get |\[instruments\]/)
   }
@@ -95,7 +149,7 @@ test("each language uses its own runtime and model SDKs remain separate", () => 
 
 test("LoongSuite Java receives literal Basic headers while other exporters decode them", () => {
   const basic = `Basic ${btoa("fixture:local-only")}`
-  for (const language of ["Python", "Go", "Java"] as const) {
+  for (const language of ["Python", "Go", "Java", "TypeScript"] as const) {
     const config = environment("https://example.org", "fixture", "local-only", language)
     const expected = language === "Java" ? basic : encodeURIComponent(basic)
     assert.ok(config.includes(`Authorization=${expected}'`))

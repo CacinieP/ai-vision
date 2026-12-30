@@ -95,20 +95,23 @@ function ExactTraceUsage({ usage }: { usage: TraceUsageSummary }) {
     [t("nativeSpanUsage.total"), usage.totalTokens],
     [t("nativeSpanUsage.input"), usage.inputTokens],
     [t("nativeSpanUsage.output"), usage.outputTokens],
+    [t("dashboard.reasoning"), usage.reasoningTokens, true],
     [t("nativeSpanUsage.cacheRead"), usage.cacheReadTokens],
     [t("nativeSpanUsage.cacheCreation"), usage.cacheCreationTokens],
   ] as const
   return (
     <div className="space-y-1.5">
       <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-0.5">
-        {counts.map(([label, count]) => (
-          <div key={label} className="contents">
-            <dt>{label}</dt>
-            <dd className="text-right tabular-nums">
-              {count?.toLocaleString(locale) ?? t("traceLabels.unknown")}
-            </dd>
-          </div>
-        ))}
+        {counts.map(([label, count, nested]) =>
+          nested && count === null ? null : (
+            <div key={label} className="contents">
+              <dt className={nested ? "pl-3" : undefined}>{label}</dt>
+              <dd className="text-right tabular-nums">
+                {count?.toLocaleString(locale) ?? t("traceLabels.unknown")}
+              </dd>
+            </div>
+          )
+        )}
       </dl>
       {usage.knownSubtotal !== null && (
         <p>

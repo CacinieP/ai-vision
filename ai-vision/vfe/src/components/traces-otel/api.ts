@@ -297,6 +297,7 @@ export interface NativeUsageItem {
     total: number | null
     cacheReadInput: number | null
     cacheWriteInput: number | null
+    reasoning?: number | null
     costCoverage?: CostCoverage | null
     inputIncludesCache: boolean | null
     unknownReason?: string | null

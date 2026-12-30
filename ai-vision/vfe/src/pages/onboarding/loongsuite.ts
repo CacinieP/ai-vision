@@ -1,4 +1,5 @@
 import { localAgents } from "./localAgents.ts"
+import { goGuides } from "./loongsuiteGo.ts"
 
 const example = `from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.tools import tool
@@ -14,16 +15,16 @@ export type Guide = {
   id: string
   name: string
   language: "Python" | "Go"
-  category: "framework" | "agentSdk" | "modelSdk" | "tools"
+  category: "framework" | "agentSdk" | "modelSdk" | "tools" | "data"
   dependency: string
   example?: string
-  mode?: "unavailable"
+  mode?: "unavailable" | "exampleOnly"
 }
 
 const examples = [
-  { id: "langchain", name: "LangChain", dependency: "langchain", example: example + `chain = model | (lambda message: {"number": int(message.content)}) | double
+  { id: "langchain", name: "LangChain", dependency: "langchain==1.7.0", example: example + `chain = model | (lambda message: {"number": int(message.content)}) | double
 print(chain.invoke("Pick a number"))` },
-  { id: "langgraph", name: "LangGraph", dependency: "langgraph", example: example + `from langgraph.graph import END, START, StateGraph
+  { id: "langgraph", name: "LangGraph", dependency: "langgraph==1.3.6", example: example + `from langgraph.graph import END, START, StateGraph
 from typing import TypedDict
 
 class State(TypedDict):
@@ -105,14 +106,21 @@ asyncio.run(run())` },
   { id: "google-adk", name: "Google ADK", dependency: "google-adk==2.17.1", example: `import asyncio
 from google.adk.agents import Agent
 from google.adk.runners import InMemoryRunner
-from google.adk.models.llm_response import LlmResponse
+from google.adk.models import BaseLlm, LlmResponse
 from google.genai import types
 
-def reply(callback_context, llm_request):
-    return LlmResponse(content=types.Content(role="model", parts=[types.Part(text="done")]))
+class LocalModel(BaseLlm):
+    async def generate_content_async(self, llm_request, stream=False):
+        yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text="done")]))
 
-agent = Agent(name="example", model="gemini-2.5-flash", before_model_callback=reply)
-asyncio.run(InMemoryRunner(agent=agent).run_debug("hello"))` },
+async def run():
+    runner = InMemoryRunner(agent=Agent(name="example", model=LocalModel(model="offline-mock")))
+    try:
+        await runner.run_debug("hello")
+    finally:
+        await runner.close()
+
+asyncio.run(run())` },
 ]
 
 const goOpenAI = `package main
@@ -226,6 +234,29 @@ export const guides: Guide[] = [
     language: entry.id === "eino" ? "Go" : "Python",
     category: ["openai-agents", "claude-agent-sdk", "google-adk"].includes(entry.id) ? "agentSdk" : "framework",
   })),
+  {
+    id: "mcp",
+    name: "MCP",
+    language: "Python",
+    category: "tools",
+    dependency: "mcp==1.25.0",
+    example: `import asyncio
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+
+server = FastMCP("catalog")
+
+@server.tool()
+def lookup(query: str) -> str:
+    return "42" if query == "price" else "unknown"
+
+async def run():
+    async with create_connected_server_and_client_session(server) as client:
+        result = await client.call_tool("lookup", {"query": "price"})
+        print(result.content[0].text)
+
+asyncio.run(run())`,
+  },
   { id: "mcp-workflow", name: "MCP + RAG", language: "Python", category: "tools", dependency: "mcp==1.30.0", example: mcpWorkflow },
   { id: "local-agents", name: "LangChain + RAG", language: "Python", category: "framework", dependency: "langchain==1.7.0", example: localAgents },
   {
@@ -253,40 +284,91 @@ asyncio.run(agent(Msg("user", "hello", "user")))`,
     ["autogen", "AutoGen", "autogen-agentchat >=0.7,<0.8"],
     ["microsoft-agent-framework", "Microsoft Agent Framework", "agent-framework-core >=1.0"],
     ["qwen-agent", "Qwen-Agent", "qwen-agent >=0.0.20"],
-    ["agno", "Agno", "agno", "unavailable"],
-    ["llama-index", "LlamaIndex", "llama-index", "unavailable"],
+    ["agno", "Agno", "agno >=2,<3"],
+    ["llama-index", "LlamaIndex", "llama-index-core >=0.11.0"],
+    ["agentuniverse", "agentUniverse", "agentuniverse==0.1.0a2 · Python >=3.10,<3.13", "unavailable"],
+    ["deerflow", "DeerFlow", "bytedance/deer-flow (source) >=2,<3 · Python >=3.12", "unavailable"],
   ]),
   ...group("Python", "agentSdk", [["strands", "Strands Agents", "strands-agents >=1.50.2,<2"]]),
   ...group("Python", "modelSdk", [
     ["google-genai", "Google GenAI", "google-genai >=1.32,<3"],
     ["dashscope", "DashScope", "dashscope >=1.0"],
     ["litellm", "LiteLLM", "litellm >=1.0"],
-    ["openai", "OpenAI", "openai", "unavailable"],
-    ["anthropic", "Anthropic", "anthropic", "unavailable"],
+    ["openai", "OpenAI", "openai >=1.26.0"],
+    ["anthropic", "Anthropic", "anthropic >=0.16.0"],
+    ["vertexai", "Vertex AI", "google-cloud-aiplatform==2.13.0"],
   ]),
-  ...group("Go", "framework", [
-    ["langchaingo", "LangChainGo", "github.com/tmc/langchaingo ≥ v0.1.13"],
-    ["trpc-agent-go", "tRPC-Agent-Go", "trpc-agent-go ≥ v0.1.0"],
+  ...group("Python", "tools", [["a2a", "A2A", "a2a-sdk==1.4.1"]]),
+  ...group("Python", "data", [
+    ["mem0", "Mem0", "mem0ai==1.0.11"],
+    ["weaviate", "Weaviate", "weaviate-client >=3,<5", "unavailable"],
   ]),
-  ...group("Go", "agentSdk", [["adk-go", "Google ADK", "google.golang.org/adk ≥ v0.2.0"]]),
-  ...group("Go", "modelSdk", [
-    ["openai-go", "OpenAI Go", "github.com/openai/openai-go ≥ v1.5.0"],
-    ["anthropic-go", "Anthropic Go", "anthropic-sdk-go ≥ v1.25.0"],
-    ["genai-go", "Google GenAI", "google.golang.org/genai ≥ v1.30.0"],
-    ["deepseek-go", "DeepSeek Go", "github.com/cohesion-org/deepseek-go ≥ v1.3.0"],
-  ]),
-  ...group("Go", "tools", [["mcp-go", "MCP Go SDK", "github.com/modelcontextprotocol/go-sdk ≥ v0.7.0"]]),
-  { id: "go-openai", name: "go-openai", language: "Go", category: "modelSdk", dependency: "github.com/sashabaranov/go-openai@v1.41.2", example: goOpenAI },
+  ...goGuides,
+  { id: "go-openai", name: "go-openai", language: "Go", category: "modelSdk", dependency: "github.com/sashabaranov/go-openai@v1.41.2", example: goOpenAI, mode: "exampleOnly" },
 ]
 
-export function environment(origin: string, uuid: string, key: string | null, language: Guide["language"] | "Java" = "Python") {
+const pythonRelease = "0.10.0"
+const upstream = {
+  Python: { version: pythonRelease, url: `https://github.com/alibaba/loongsuite-python/releases/tag/v${pythonRelease}` },
+  Go: { version: "1.15.0", url: "https://github.com/alibaba/loongsuite-go/releases/tag/v1.15.0" },
+  Java: { version: "0.3.0", url: "https://github.com/alibaba/loongsuite-java/tree/v0.3.0" },
+  TypeScript: { version: "0.1.1", url: "https://www.npmjs.com/package/@loongsuite/otel-util-genai/v/0.1.1" },
+}
+
+type Verification = {
+  version: string
+  dependency: string
+  evidence: string
+}
+
+const candidates = [
+  ...guides,
+  { id: "java", language: "Java", category: "manual", name: "LoongSuite Java · otel-util-genai" } as const,
+  { id: "nodejs", language: "TypeScript", category: "manual", name: "@loongsuite/otel-util-genai" } as const,
+]
+
+export function buildSupportMatrix(verified: Record<string, Verification>) {
+  return candidates.map((guide) => {
+    const { version, url } = upstream[guide.language]
+    const dependency = "dependency" in guide ? guide.dependency : guide.name
+    const record = verified[guide.id]
+    if (guide.id === "deerflow") {
+      return { ...guide, version, url: "https://github.com/bytedance/deer-flow", status: "alternative_path" as const }
+    }
+    if (guide.id === "weaviate") {
+      return { ...guide, version, url, status: "requires_adapter" as const }
+    }
+    if (
+      !("mode" in guide && guide.mode) &&
+      record?.version === version &&
+      record.dependency === dependency &&
+      record.evidence.trim()
+    ) {
+      return { ...guide, version, url, status: "verified" as const, evidence: record.evidence }
+    }
+    return { ...guide, version, url, status: "not_verified" as const }
+  })
+}
+
+export const supportMatrix = buildSupportMatrix({})
+
+export const onboardingGuides = supportMatrix
+  .filter((guide) => guide.status !== "alternative_path" && guide.status !== "requires_adapter" && !("mode" in guide && guide.mode === "unavailable"))
+  .sort((left, right) => Number(right.status === "verified") - Number(left.status === "verified"))
+
+export function environment(origin: string, uuid: string, key: string | null, language: Guide["language"] | "Java" | "TypeScript" = "Python") {
   const basic = key ? `Basic ${btoa(`${uuid}:${key}`)}` : "Basic <project-credential>"
   const auth = language === "Java" ? basic : encodeURIComponent(basic)
   return [
     "export OTEL_TRACES_EXPORTER=otlp",
     "export OTEL_METRICS_EXPORTER=none",
     "export OTEL_LOGS_EXPORTER=none",
-    "export OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false",
+    `export OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=${language === "TypeScript" ? "NO_CONTENT" : "false"}`,
+    ...(language === "Python" ? [
+      "export OTEL_INSTRUMENTATION_MCP_CAPTURE_INPUT=false",
+      "export ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false",
+      "export ADK_CAPTURE_MCP_HTTP_BODIES=false",
+    ] : []),
     "export OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf",
     `export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT='${origin}/api/public/otel/v1/traces'`,
     `export OTEL_EXPORTER_OTLP_TRACES_HEADERS='Authorization=${auth}'`,
@@ -294,25 +376,74 @@ export function environment(origin: string, uuid: string, key: string | null, la
 }
 
 export function install(guide: Guide, complete = false) {
+  const commands = setupCommands(guide, complete)
+  return commands && [commands.install, commands.run].filter(Boolean).join(" && ")
+}
+
+const releasePlugins: Record<string, string> = {
+  a2a: "a2a",
+  mem0: "mem0",
+  vertexai: "vertexai",
+  agno: "agno",
+  "llama-index": "llama-index",
+  mcp: "mcp",
+  openai: "openai-v2",
+  "openai-agents": "openai-agents",
+}
+
+function installReleasePlugin(plugin: string, requirements: string[]) {
+  const wheel = `loongsuite_instrumentation_${plugin.replaceAll("-", "_")}-${pythonRelease}-py3-none-any.whl`
+  return `python -c '
+import hashlib, io, pathlib, subprocess, sys, tarfile, tempfile, urllib.request
+
+url = "https://api.github.com/repos/alibaba/loongsuite-python/releases/assets/931989205"
+request = urllib.request.Request(url, headers={"Accept": "application/octet-stream"})
+with urllib.request.urlopen(request, timeout=60) as response:
+    data = response.read()
+if hashlib.sha256(data).hexdigest() != "a4d6a9bb0d80fb3caf56fda2ef5568bf1de1ccf4d0ecb7e0c01be37fb99376f0":
+    raise SystemExit("LoongSuite release checksum mismatch")
+with tempfile.TemporaryDirectory() as directory, tarfile.open(fileobj=io.BytesIO(data)) as archive:
+    wheel = pathlib.Path(directory) / "${wheel}"
+    wheel.write_bytes(archive.extractfile(wheel.name).read())
+    subprocess.check_call([sys.executable, "-m", "pip", "install", str(wheel), *${JSON.stringify(requirements)}])
+'`
+}
+
+export function setupCommands(guide: Guide, complete = false) {
   if (guide.mode === "unavailable") return null
+  if (guide.mode === "exampleOnly" && !complete) return null
   if (complete && !guide.example) return null
   if (guide.language === "Go") {
     const build = "otel go build -o ./instrumented-app . && ./instrumented-app"
-    return complete ? `go mod init example.org/tracecheck && go get ${guide.dependency} && ${build}` : build
+    return { install: complete ? `go mod init example.org/tracecheck && go get ${guide.dependency}` : null, run: build }
   }
   const plugins = ["mcp-workflow", "google-adk"].includes(guide.id) ? [] : [guide.id === "local-agents" ? "langchain" : guide.id]
   if (["deepagents", "langgraph"].includes(guide.id)) plugins.push("langchain")
   if (["deepagents", "langchain", "local-agents"].includes(guide.id)) plugins.push("langgraph")
-  const source = "https://github.com/alibaba/loongsuite-python/archive/67e82cfd43a4b339624db6e880701d6c0713a640.zip#subdirectory="
-  const packages = guide.id === "openai-agents"
-    ? [`'${source}util/opentelemetry-util-genai'`, `'${source}instrumentation-loongsuite/loongsuite-instrumentation-openai-agents'`]
-    : plugins.map((name) => `'loongsuite-instrumentation-${name}${complete ? "[instruments]" : ""}==0.9.0'`)
+  const packages = [
+    ...(complete ? [guide.dependency] : []),
+    `loongsuite-distro==${pythonRelease}`,
+    "opentelemetry-exporter-otlp-proto-http==1.45.2",
+  ]
+  const releasePlugin = releasePlugins[guide.id]
+  if (releasePlugin) {
+    if (guide.id === "openai") packages.push("wrapt==1.17.3")
+    return {
+      install: installReleasePlugin(releasePlugin, packages),
+      run: guide.id === "mem0" ? "MEM0_TELEMETRY=false loongsuite-instrument python app.py" : "loongsuite-instrument python app.py",
+    }
+  }
+  packages.push(...plugins.map((name) => `'loongsuite-instrumentation-${name}${complete ? "[instruments]" : ""}==${pythonRelease}'`))
   if (guide.id === "local-agents" && complete) packages.push("torch==2.8.0", "transformers==4.56.2")
   if (guide.id === "agentscope" && complete) {
     packages.push("mcp==1.30.0", "greenlet==3.5.6", "tqdm==4.70.2")
   }
-  const runtime = guide.id === "google-adk"
-    ? 'OTEL_PYTHON_DISABLED_INSTRUMENTATIONS="${OTEL_PYTHON_DISABLED_INSTRUMENTATIONS:+$OTEL_PYTHON_DISABLED_INSTRUMENTATIONS,}google-adk" loongsuite-instrument python app.py'
+  const disabled = guide.id === "google-adk" ? "google-adk" : guide.id === "deepagents" ? "langchain,langgraph" : null
+  const runtime = disabled
+    ? `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS="\${OTEL_PYTHON_DISABLED_INSTRUMENTATIONS:+$OTEL_PYTHON_DISABLED_INSTRUMENTATIONS,}${disabled}" loongsuite-instrument python app.py`
     : "loongsuite-instrument python app.py"
-  return `python -m pip install ${complete ? guide.dependency + " " : ""}loongsuite-distro==0.9.0 opentelemetry-exporter-otlp-proto-http==1.45.2 ${packages.join(" ")} && ${runtime}`
+  return {
+    install: `python -m pip install ${packages.join(" ")}`,
+    run: runtime,
+  }
 }

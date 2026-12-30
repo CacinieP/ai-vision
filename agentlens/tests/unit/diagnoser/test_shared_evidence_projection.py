@@ -72,7 +72,7 @@ def test_coding_current_request_excludes_history_and_preserves_block_sources(run
 
 
 @pytest.mark.parametrize("sdk", ["langfuse", "relay"])
-@pytest.mark.parametrize("runtime", ["langchain", "deepagents", "langfuse-sdk"])
+@pytest.mark.parametrize("runtime", ["langchain", "deepagents", "langfuse-sdk", "loongsuite"])
 def test_framework_maps_supplied_tool_context_with_generation_relation(runtime, sdk):
     tool_message = (
         {"type": "tool", "content": "receipt 391", "tool_call_id": "call-1"}
@@ -156,6 +156,20 @@ def test_retrieval_output_alone_does_not_prove_supplied_context():
     ).require_projection()
     assert projection.provided_context is None
     assert projection.retrieval_observations[0].content == "unused fact"
+
+
+def test_loongsuite_unknown_operation_does_not_supply_a_model_answer():
+    child = row(
+        "child",
+        "custom",
+        **{
+            "gen_ai.operation.name": "custom_unknown",
+            "gen_ai.output.messages": [{"role": "assistant", "content": "not a model answer"}],
+        },
+    )
+    del child["attributes.gen_ai.span.kind"]
+    trace = Trace(trace_id="t", runtime_type="loongsuite", spans=[row("root", "AGENT"), child])
+    assert project_trace(trace).require_projection().final_output is None
 
 
 def test_missing_framework_facts_remain_unknown():

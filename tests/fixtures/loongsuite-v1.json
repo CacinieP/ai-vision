@@ -1,0 +1,62 @@
+[
+  {
+    "attributes": {"gen_ai.operation.name": "custom_unknown"},
+    "kind": "SPAN", "total": null, "read": null, "write": null, "reasoning": null
+  },
+  {
+    "attributes": {"gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": 12},
+    "kind": "GENERATION", "input": 12, "output": null, "total": null, "read": null, "write": null, "reasoning": null
+  },
+  {
+    "attributes": {"gen_ai.operation.name": "chat", "gen_ai.usage.output_tokens": 5},
+    "kind": "GENERATION", "input": null, "output": 5, "total": null, "read": null, "write": null, "reasoning": null
+  },
+  {
+    "attributes": {
+      "gen_ai.operation.name": "chat",
+      "gen_ai.usage.input_tokens": 0,
+      "agentic.usage.input_tokens.missing": "true",
+      "gen_ai.usage.output_tokens": 5
+    },
+    "kind": "GENERATION", "input": null, "output": 5, "total": null, "read": null, "write": null, "reasoning": null
+  },
+  {
+    "attributes": {"gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": 0, "gen_ai.usage.output_tokens": 0},
+    "kind": "GENERATION", "input": 0, "output": 0, "total": 0, "read": null, "write": null, "reasoning": null
+  },
+  {
+    "attributes": {"gen_ai.operation.name": "react", "gen_ai.span.kind": "STEP"},
+    "kind": "CHAIN", "total": null, "read": null, "write": null, "reasoning": null
+  },
+  {
+    "attributes": {
+      "gen_ai.operation.name": "chat",
+      "gen_ai.span.kind": "CHAT",
+      "gen_ai.usage.input_tokens": 12,
+      "gen_ai.usage.output_tokens": 5,
+      "gen_ai.usage.input_cached_tokens": 0,
+      "gen_ai.usage.details.cache_read_input_tokens": 4,
+      "gen_ai.usage.cache_write.input_tokens": 2,
+      "gen_ai.usage.cache_creation_input_tokens": 7,
+      "gen_ai.usage.reasoning.output_tokens": 3
+    },
+    "kind": "GENERATION", "input": 12, "output": 5, "total": 17, "read": 0, "write": 2, "reasoning": 3
+  },
+  {
+    "attributes": {
+      "gen_ai.operation.name": "chat",
+      "aivision.normalization.sources": "{\"gen_ai.operation.name\":\"gen_ai.span.kind\"}",
+      "gen_ai.span.kind": "TOOL"
+    },
+    "kind": "TOOL", "total": null, "read": null, "write": null, "reasoning": null
+  },
+  {
+    "attributes": {
+      "gen_ai.operation.name": "chain",
+      "gen_ai.usage.total_tokens": 20,
+      "gen_ai.usage.details.cache_read_input_tokens": 8,
+      "gen_ai.usage.details.cache_creation_input_tokens": 1
+    },
+    "kind": "CHAIN", "total": 20, "read": 8, "write": 1, "reasoning": null
+  }
+]

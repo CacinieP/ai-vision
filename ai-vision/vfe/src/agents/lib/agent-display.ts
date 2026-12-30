@@ -35,15 +35,16 @@ export function resolveAgentDisplayName(
   )
 }
 
-export function isLangfuseAgentProduct(product?: string | null): boolean {
-  return product?.toLowerCase() === "langfuse"
+export function isMultiProjectProduct(product?: string | null): boolean {
+  const normalized = product?.toLowerCase()
+  return normalized === "langfuse" || normalized === "loongsuite"
 }
 
 export function resolveAgentInstanceDisplayName(
   agent: Agent,
   agentTypes: AgentType[]
 ): string {
-  if (isLangfuseAgentProduct(agent.agent_product)) {
+  if (isMultiProjectProduct(agent.agent_product)) {
     const projectName = agent.custom_name?.trim() || agent.name?.trim()
     if (projectName) return projectName
   }

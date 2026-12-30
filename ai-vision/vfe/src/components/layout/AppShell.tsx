@@ -538,6 +538,7 @@ export function AppShell() {
   const isManagementPage =
     location.pathname === "/access" ||
     location.pathname === "/access/langfuse-onboarding" ||
+    location.pathname === "/access/loongsuite-onboarding" ||
     location.pathname === "/access/relay-onboarding" ||
     location.pathname === "/settings" ||
     isPricingPage ||
@@ -580,21 +581,22 @@ export function AppShell() {
     location.pathname,
     location.search
   )
+  const projectNavigationSearch = buildSharedNavigationSearch(location.search, {
+    includeAgentUuid: shouldSyncAgentUrl(location.pathname),
+  })
   const dashboardLink = currentDashboardRoute
     ? buildAgentDashboardUrl(currentDashboardRoute.agentProduct, {
         search: location.search,
         spaceId: currentDashboardRoute.spaceId,
         agentUuid: currentDashboardRoute.agentUuid,
       })
-    : `/dashboard${sharedNavigationSearch}`
+    : `/dashboard${projectNavigationSearch}`
   const mainNavTargets = useMemo(
     () => ({
       "/dashboard": dashboardLink,
-      "/trace": `/trace${buildSharedNavigationSearch(location.search, {
-        includeAgentUuid: shouldSyncAgentUrl(location.pathname),
-      })}`,
+      "/trace": `/trace${projectNavigationSearch}`,
     }),
-    [dashboardLink, location.pathname, location.search]
+    [dashboardLink, projectNavigationSearch]
   )
 
   return (

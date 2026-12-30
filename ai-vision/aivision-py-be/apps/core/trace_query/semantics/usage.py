@@ -26,12 +26,14 @@ STANDARD = {
         "gen_ai.usage.cache_read.input_tokens",
         "gen_ai.usage.input_cached_tokens",
         "gen_ai.usage.cache_read_input_tokens",
+        "gen_ai.usage.details.cache_read_input_tokens",
     ),
     "cacheWriteInput": (
         "gen_ai.usage.cache_creation.input_tokens",
         "gen_ai.usage.cache_write.input_tokens",
         "gen_ai.usage.cache_creation_input_tokens",
         "gen_ai.usage.cache_write_input_tokens",
+        "gen_ai.usage.details.cache_creation_input_tokens",
     ),
     "reasoning": (
         "gen_ai.usage.reasoning_tokens",

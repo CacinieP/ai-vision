@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 from datetime import timedelta
+from io import StringIO
 from secrets import token_hex, token_urlsafe
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -1031,6 +1032,73 @@ class PilotReceiptUpgradeTests(PilotIngestFixture, TransactionTestCase):
     CREDENTIAL_ENCRYPTION_KEY=token_hex(32),
 )
 class LangfuseOtelCompatibilityTests(PilotIngestFixture, SpaceKeyTestCase):
+    @patch("apps.core.views.langfuse_ingest.requests.post")
+    def test_loongsuite_otlp_routes_only_to_the_bound_project(self, post):
+        call_command(
+            "configure_third_party_agents", endpoint="http://query.test",
+            agent_product=["loongsuite"], stdout=StringIO(),
+        )
+        console = APIClient()
+        console.force_authenticate(user=self.user)
+        projects_url = f"/api/v1/spaces/{self.space.uuid}/agents"
+
+        def create_project(name):
+            created = console.post(
+                f"{projects_url}/create", {"agent_product": "loongsuite", "name": name}, format="json",
+            )
+            self.assertEqual(created.data["code"], 0, created.data)
+            uuid = created.data["data"]["agent_uuid"]
+            credential = console.post(f"{projects_url}/{uuid}/onboarding-credential")
+            self.assertEqual(credential.status_code, 200)
+            return uuid, credential.data["data"]["key"]
+
+        def send(uuid, key, trace_id):
+            batch = ExportTraceServiceRequest()
+            scope = batch.resource_spans.add().scope_spans.add()
+            scope.scope.name = "@loongsuite/otel-util-genai"
+            span = scope.spans.add(trace_id=trace_id, span_id=b"01234567", name="chat offline-mock")
+            span.attributes.add(key="gen_ai.operation.name").value.string_value = "chat"
+            credentials = base64.b64encode(f"{uuid}:{key}".encode()).decode()
+            return self.client.post(
+                self.url, data=batch.SerializeToString(), content_type="application/x-protobuf",
+                HTTP_AUTHORIZATION=f"Basic {credentials}",
+            )
+
+        first, first_key = create_project("Calculator")
+        second, second_key = create_project("Assistant")
+        self.assertNotEqual(first, second)
+        post.return_value = SimpleNamespace(status_code=200, content=b"", headers={})
+        for uuid, key, trace_id in ((first, first_key, b"a" * 16), (second, second_key, b"b" * 16)):
+            response = send(uuid, key, trace_id)
+            self.assertEqual(response.status_code, 200, response.content)
+            post.assert_called_once()
+            forwarded = post.call_args.kwargs
+            token = forwarded["headers"]["Authorization"].removeprefix("Bearer ")
+            claims = verify_ingest_token(token, b"langfuse-compatibility-signing-secret")
+            self.assertEqual(
+                (claims["sp"], claims["ap"], claims["aid"]), (self.space.uuid, "loongsuite", uuid)
+            )
+            resource = ExportTraceServiceRequest.FromString(forwarded["data"]).resource_spans[0]
+            products = [
+                item.value.string_value for item in resource.resource.attributes if item.key == "ant.agent.product"
+            ]
+            self.assertEqual(products, ["loongsuite"])
+            self.assertEqual(resource.scope_spans[0].spans[0].trace_id, trace_id)
+            if uuid == first:
+                self.assertEqual(Agent.objects.get(uuid=second).status, 2)
+            post.reset_mock()
+
+        other_space = Space.objects.create(name="Other", type=2, scope=1, creator=self.user)
+        other_key, prefix, key_hash = SpaceKey.generate_key()
+        SpaceKey.objects.create(space=other_space, key_prefix=prefix, key_hash=key_hash)
+        self.assertEqual(send(first, second_key, b"c" * 16).status_code, 404)
+        self.assertEqual(send(first, other_key, b"d" * 16).status_code, 404)
+        revoked = SpaceKey.objects.get(onboarding_agent__uuid=first)
+        revoked.enabled = False
+        revoked.save(update_fields=["enabled"])
+        self.assertEqual(send(first, first_key, b"e" * 16).status_code, 401)
+        post.assert_not_called()
+
     def test_forwards_official_langfuse_otlp_using_the_revealed_project_key(self):
         console = APIClient()
         console.force_authenticate(user=self.user)

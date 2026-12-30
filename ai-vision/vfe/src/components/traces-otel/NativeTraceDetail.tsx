@@ -3478,6 +3478,17 @@ function UsageBreakdown({ usage }: { usage: TraceUsageSummary }) {
           </span>
         </span>
       </div>
+      {usage.reasoningTokens !== null && (
+        <div className="flex items-center justify-between gap-3 pl-4 text-xs text-muted-foreground">
+          <LabsMetricLabel
+            label={t("dashboard.reasoning")}
+            help={t("dashboard.reasoningHelp")}
+          />
+          <span className="font-mono tabular-nums">
+            {countText(usage.reasoningTokens)}
+          </span>
+        </div>
+      )}
       <div className="flex items-center justify-between gap-3 border-t pt-1.5">
         <span className="min-w-0 font-medium">
           {t("nativeSpanUsage.total")}

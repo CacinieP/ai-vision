@@ -1,3 +1,5 @@
+import { onboardingGuides } from "./loongsuite.ts"
+
 export type IntegrationKind = "observability_sdk" | "partner_runtime"
 
 export type IntegrationMetadata = {
@@ -17,6 +19,16 @@ export type FrameworkPreview = {
   marketSort?: number
   marketPreview?: boolean
 }
+
+export const loongSuiteFrameworks: FrameworkPreview[] = [
+  { id: "langchain", label: "LangChain", logo: "/assets/frameworks/langchain-brand.svg" },
+  { id: "langgraph", label: "LangGraph", logo: "/assets/frameworks/langgraph.svg" },
+  { id: "deepagents", label: "Deep Agents", logo: "/assets/frameworks/deep-agents.svg" },
+  { id: "claude-agent-sdk", label: "Claude Agent SDK", logo: "/assets/frameworks/claude-agent-sdk.png" },
+  { id: "openai-agents", label: "OpenAI Agents SDK", logo: "/assets/frameworks/openai-agents.svg", logoInvertInDark: true },
+  { id: "google-adk", label: "Google ADK", logo: "/assets/frameworks/google-adk.png" },
+  { id: "eino", label: "Eino", logo: "/assets/frameworks/eino.png", logoLayout: "wide" },
+]
 
 type CatalogEntry = {
   agent_product: string
@@ -141,6 +153,7 @@ function getAgentIntegration(entry: CatalogEntry): AgentIntegration | null {
           (item.logo === undefined || typeof item.logo === "string")
       )
     : []
+  const loongSuite = entry.agent_product === "loongsuite"
   return {
     ...metadata,
     product: entry.agent_product,
@@ -148,11 +161,14 @@ function getAgentIntegration(entry: CatalogEntry): AgentIntegration | null {
       entry.display_name || legacy?.displayName || entry.agent_product,
     description: entry.description || "",
     icon: entry.icon || legacy?.icon || null,
-    frameworks,
-    marketTitleKey: legacy?.marketTitleKey,
-    marketDescriptionKey: legacy?.marketDescriptionKey,
+    frameworks: loongSuite ? loongSuiteFrameworks.map(item => ({
+      ...item,
+      marketPreview: onboardingGuides.some(guide => guide.id === item.id && guide.status === "verified"),
+    })) : frameworks,
+    marketTitleKey: loongSuite ? "loongsuite.title" : legacy?.marketTitleKey,
+    marketDescriptionKey: loongSuite ? "loongsuite.description" : legacy?.marketDescriptionKey,
     marketTestId:
-      legacy?.marketTestId || `${entry.agent_product}-integration-card`,
+      loongSuite ? "loongsuite-market-card" : legacy?.marketTestId || `${entry.agent_product}-integration-card`,
   }
 }
 
@@ -225,6 +241,7 @@ export function getIntegrationProjectIdentity(
         (candidate) =>
           candidate.id === framework || candidate.label === framework
       )?.label ||
+      (product === "loongsuite" && onboardingGuides.find((guide) => guide.id === framework)?.name) ||
       framework ||
       undefined,
     integration,

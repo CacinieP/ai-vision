@@ -147,6 +147,8 @@ def _plugin_config_guide(plugin):
         return guide
     examples_dir_rel = plugin.get("examples_dir")
     if not examples_dir_rel:
+        if plugin.get("integration"):
+            return {"frameworks": [], "integration": plugin["integration"]}
         return installation_guide(plugin)
     examples_dir = plugins_root() / examples_dir_rel
     if not examples_dir.is_dir():

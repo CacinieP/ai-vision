@@ -11,7 +11,7 @@ Runner 按 Dataset runtime 对完整 Trace 投影一次，所有 Executor 消费
 
 | Projector | Canonical runtime | Aliases | Builtin scenarios | 映射说明 |
 |---|---|---|---|---|
-| FrameworkProjector | `langchain` | `langgraph`、`deepagents`、`deep-agents`、`langfuse-sdk` | `common` | [Framework](framework.md) |
+| FrameworkProjector | `langchain` | `langgraph`、`deepagents`、`deep-agents`、`langfuse-sdk`、`loongsuite` | `common` | [Framework](framework.md) |
 | CodingProjector | `cc` | `claudecode`、`codex`、`codefuse`、`antcc`、`antcodex`、`dsh` | `common`、`coding` | [Coding](coding.md) |
 
 没有 Common/generic fallback。退役与未知 runtime 保留原 runtime/spans，不再生产退役语义事实。

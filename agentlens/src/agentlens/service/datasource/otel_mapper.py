@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 
 from .normalizers import (
@@ -81,7 +82,34 @@ def _coerce_upper_string(value: object) -> str | None:
     return stripped.upper() if stripped else None
 
 
+_OPERATION_TYPES = {
+    **dict.fromkeys(
+        ("chat", "generate_content", "realtime_inference", "text_completion"), "GENERATION"
+    ),
+    **dict.fromkeys(("embed", "embedding", "embeddings", "create_embedding"), "EMBEDDING"),
+    **dict.fromkeys(("workflow", "invoke_workflow", "chain", "memory", "rerank"), "CHAIN"),
+    "invoke_agent": "AGENT",
+    "create_agent": "AGENT",
+    "execute_tool": "TOOL",
+    "retrieval": "RETRIEVER",
+    "react": "CHAIN",
+    "skill": "SPAN",
+    "invoke_skill": "SPAN",
+}
+
+
 def build_observation_type(row: Mapping[str, object]) -> str:
+    operation = coerce_string(row.get("attributes.gen_ai.operation.name"))
+    operation_type = _OPERATION_TYPES.get(operation.lower()) if operation else None
+    sources = row.get("attributes.aivision.normalization.sources")
+    if isinstance(sources, str):
+        try:
+            sources = json.loads(sources)
+        except ValueError:
+            sources = None
+    if operation_type and not (isinstance(sources, Mapping) and "gen_ai.operation.name" in sources):
+        return operation_type
+
     langfuse_type = _coerce_upper_string(row.get("attributes.langfuse.observation.type"))
     if langfuse_type:
         return langfuse_type
@@ -97,6 +125,9 @@ def build_observation_type(row: Mapping[str, object]) -> str:
             "MCP": "TOOL",
             "RETRIEVER": "RETRIEVER",
             "RERANKER": "CHAIN",
+            "STEP": "CHAIN",
+            "CHAIN": "CHAIN",
+            "WORKFLOW": "CHAIN",
             "EMBEDDING": "EMBEDDING",
             "GUARDRAIL": "GUARDRAIL",
         }
@@ -104,24 +135,7 @@ def build_observation_type(row: Mapping[str, object]) -> str:
         if mapped:
             return mapped
 
-    operation_name = coerce_string(row.get("attributes.gen_ai.operation.name"))
-    if operation_name:
-        normalized_operation = operation_name.lower()
-        if normalized_operation in {"invoke_agent", "create_agent"}:
-            return "AGENT"
-        if normalized_operation == "execute_tool":
-            return "TOOL"
-        if normalized_operation == "retrieval":
-            return "RETRIEVER"
-        if normalized_operation in {"embed", "embedding", "embeddings", "create_embedding"}:
-            return "EMBEDDING"
-        if normalized_operation in {"workflow", "invoke_workflow", "chain", "memory", "rerank"}:
-            return "CHAIN"
-        if normalized_operation in {"skill", "invoke_skill"}:
-            return "SPAN"
-        return "GENERATION"
-
-    return "SPAN"
+    return operation_type or "SPAN"
 
 
 def build_observation_level(row: Mapping[str, object]) -> str:
@@ -145,32 +159,60 @@ def build_model_parameters(row: Mapping[str, object]) -> dict[str, object] | Non
     return parameters or None
 
 
+def _usage_count(row: Mapping[str, object], *aliases: str) -> float | None:
+    for alias in aliases:
+        value = coerce_float(row.get(f"attributes.gen_ai.usage.{alias}"))
+        if value is not None and value >= 0:
+            return value
+    return None
+
+
 def build_usage_details(row: Mapping[str, object]) -> dict[str, float] | None:
     usage_details: dict[str, float] = {}
-    input_tokens = coerce_float(row.get("attributes.gen_ai.usage.input_tokens"))
-    output_tokens = coerce_float(row.get("attributes.gen_ai.usage.output_tokens"))
-    total_tokens = coerce_float(row.get("attributes.gen_ai.usage.total_tokens"))
-    cache_read_input_tokens = coerce_float(
-        row.get("attributes.gen_ai.usage.details.cache_read_input_tokens")
+    for field in ("input", "output", "total"):
+        missing = row.get(f"attributes.agentic.usage.{field}_tokens.missing")
+        if missing is True or missing == "true":
+            continue
+        count = _usage_count(row, f"{field}_tokens")
+        if count is not None:
+            usage_details[field] = count
+    if "total" not in usage_details and "input" in usage_details and "output" in usage_details:
+        usage_details["total"] = usage_details["input"] + usage_details["output"]
+    cache_read_input_tokens = _usage_count(
+        row,
+        "cache_read.input_tokens",
+        "input_cached_tokens",
+        "cache_read_input_tokens",
+        "details.cache_read_input_tokens",
     )
-    cache_creation_input_tokens = coerce_float(
-        row.get("attributes.gen_ai.usage.details.cache_creation_input_tokens")
+    cache_creation_input_tokens = _usage_count(
+        row,
+        "cache_creation.input_tokens",
+        "cache_write.input_tokens",
+        "cache_creation_input_tokens",
+        "cache_write_input_tokens",
+        "details.cache_creation_input_tokens",
+    )
+    reasoning = _usage_count(
+        row,
+        "reasoning_tokens",
+        "reasoning.output_tokens",
+        "reasoning_output_tokens",
+        "output_reasoning_tokens",
     )
 
-    if input_tokens is not None:
-        usage_details["input"] = input_tokens
-    if output_tokens is not None:
-        usage_details["output"] = output_tokens
-    if total_tokens is not None:
-        usage_details["total"] = total_tokens
-    elif input_tokens is not None or output_tokens is not None:
-        usage_details["total"] = (input_tokens or 0.0) + (output_tokens or 0.0)
     if cache_read_input_tokens is not None:
         usage_details["cache_read.input"] = cache_read_input_tokens
     if cache_creation_input_tokens is not None:
         usage_details["cache_creation.input"] = cache_creation_input_tokens
+    if reasoning is not None:
+        usage_details["reasoning"] = reasoning
 
     return usage_details or None
+
+
+def _token_count(usage: Mapping[str, float] | None, field: str) -> int | None:
+    return int(usage[field]) if usage and field in usage else None
 
 
 def build_cost_details(row: Mapping[str, object]) -> dict[str, float] | None:
@@ -227,18 +269,9 @@ def map_span_row_to_observation(row: Mapping[str, object]) -> dict[str, object]:
         latency = (end_dt - start_dt).total_seconds()
 
     usage_details = build_usage_details(row)
-    input_tokens = coerce_int(
-        usage_details.get("input") if usage_details else None,
-        default=0,
-    )
-    output_tokens = coerce_int(
-        usage_details.get("output") if usage_details else None,
-        default=0,
-    )
-    total_tokens = coerce_int(
-        usage_details.get("total") if usage_details else None,
-        default=input_tokens + output_tokens,
-    )
+    input_tokens = _token_count(usage_details, "input")
+    output_tokens = _token_count(usage_details, "output")
+    total_tokens = _token_count(usage_details, "total")
     cost_details = build_cost_details(row)
     total_cost = None
     if cost_details is not None:
@@ -344,18 +377,9 @@ def map_root_span_row_to_trace(
     latency: float | None = None,
 ) -> dict[str, object]:
     usage_details = build_usage_details(row)
-    input_tokens = coerce_int(
-        usage_details.get("input") if usage_details else None,
-        default=0,
-    )
-    output_tokens = coerce_int(
-        usage_details.get("output") if usage_details else None,
-        default=0,
-    )
-    total_tokens = coerce_int(
-        usage_details.get("total") if usage_details else None,
-        default=input_tokens + output_tokens,
-    )
+    input_tokens = _token_count(usage_details, "input")
+    output_tokens = _token_count(usage_details, "output")
+    total_tokens = _token_count(usage_details, "total")
     cost_details = build_cost_details(row)
     total_cost = None
     if cost_details is not None:

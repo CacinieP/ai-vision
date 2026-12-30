@@ -82,6 +82,10 @@ export const RUNTIME_REGISTRY: Record<string, RuntimeRegistryEntry> = {
     dashboard: FrameworkDashboard,
     dashboardSessionSemantics: "canonical-trace-v1",
   },
+  loongsuite: {
+    dashboard: FrameworkDashboard,
+    dashboardSessionSemantics: "canonical-trace-v1",
+  },
   "langfuse-sdk": {
     dashboard: FrameworkDashboard,
     dashboardSessionSemantics: "canonical-trace-v1",

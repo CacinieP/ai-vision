@@ -43,6 +43,7 @@ const GEN_AI_KIND_MAP: Record<string, SpanKind> = {
   chat: "span",
   mcp: "tool",
   reranker: "chain",
+  step: "chain",
   guardrail: "span",
   generation: "generation",
   agent: "agent",
@@ -68,6 +69,7 @@ const GEN_AI_OP_MAP: Record<string, SpanKind> = {
   embeddings: "embedding",
   create_embedding: "embedding",
   rerank: "chain",
+  react: "chain",
 }
 
 const OTEL_KIND_MAP: Record<string, SpanKind> = {
@@ -141,6 +143,8 @@ export function resolveSpanKind(span: OTelSpan): SpanKind | null {
     const mapped = OTEL_KIND_MAP[String(span.kind)]
     if (mapped) return mapped
   }
+
+  if (opName) return "span"
 
   // Best-effort heuristic from span name — may produce false positives
   const name = (span.name || "").toLowerCase()

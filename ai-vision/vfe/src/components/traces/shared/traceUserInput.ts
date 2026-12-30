@@ -131,6 +131,7 @@ const OPERATION_KINDS: Record<string, string> = {
   invoke_workflow: "WORKFLOW",
   workflow: "WORKFLOW",
   chain: "CHAIN",
+  react: "CHAIN",
   retrieval: "RETRIEVER",
 }
 

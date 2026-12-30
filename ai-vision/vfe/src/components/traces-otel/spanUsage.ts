@@ -13,7 +13,24 @@ export interface SpanUsage {
 }
 
 export type ReportedSpanUsage = {
-  [Key in keyof SpanUsage]: number | null
+  [Key in keyof SpanUsage | "reasoningTokens"]: number | null
+}
+
+const reasoningKeys = [
+  "gen_ai.usage.reasoning_tokens",
+  "gen_ai.usage.reasoning.output_tokens",
+  "gen_ai.usage.reasoning_output_tokens",
+  "gen_ai.usage.output_reasoning_tokens",
+]
+
+export function reportedReasoningTokens(
+  read: (key: string) => number | null
+): number | null {
+  for (const key of reasoningKeys) {
+    const value = read(key)
+    if (value !== null) return value
+  }
+  return null
 }
 
 export function measurementNumber(value: unknown): number | null {
@@ -61,7 +78,7 @@ function attributeObject(rawValue: unknown): Record<string, unknown> {
 // langfuse_ingest._normalize_token_usage. Exclusive input/output and inferred
 // absent buckets require backend normalization and are deliberately excluded.
 const DIRECT_USAGE_SOURCES: Record<
-  keyof SpanUsage,
+  keyof ReportedSpanUsage,
   { langfuse: string[]; openinference: string; standardAliases?: string[] }
 > = {
   inputTokens: {
@@ -71,6 +88,17 @@ const DIRECT_USAGE_SOURCES: Record<
   outputTokens: {
     langfuse: ["completion_tokens", "output_tokens"],
     openinference: "llm.token_count.completion",
+  },
+  reasoningTokens: {
+    langfuse: [
+      "output_reasoning",
+      "reasoning_tokens",
+      "output_reasoning_tokens",
+      "completion_tokens_details.reasoning_tokens",
+      "output_tokens_details.reasoning_tokens",
+    ],
+    openinference: "llm.token_count.completion_details.reasoning",
+    standardAliases: reasoningKeys.slice(1),
   },
   totalTokens: {
     langfuse: ["total", "total_tokens"],
@@ -116,7 +144,10 @@ export function extractReportedSpanUsage(
   // Older collectors derived inclusive counts from incomplete SDK buckets.
   // Provenance also marks direct copies: recover those original measurements
   // without trusting a stale target or reproducing backend derivation rules.
-  const measured = (key: string, field: keyof SpanUsage): number | null => {
+  const measured = (
+    key: string,
+    field: keyof ReportedSpanUsage
+  ): number | null => {
     if (!Object.hasOwn(sources, key)) return reportedNumber(attrs, key)
     const source = sources[key]
     const direct = DIRECT_USAGE_SOURCES[field]
@@ -145,6 +176,9 @@ export function extractReportedSpanUsage(
   return {
     inputTokens,
     outputTokens,
+    reasoningTokens: reportedReasoningTokens((key) =>
+      measured(key, "reasoningTokens")
+    ),
     totalTokens:
       measured("gen_ai.usage.total_tokens", "totalTokens") ??
       (inputTokens !== null && outputTokens !== null
@@ -152,7 +186,12 @@ export function extractReportedSpanUsage(
         : null),
     cacheReadTokens:
       measured("gen_ai.usage.cache_read.input_tokens", "cacheReadTokens") ??
+      measured("gen_ai.usage.input_cached_tokens", "cacheReadTokens") ??
       measured("gen_ai.usage.cache_read_input_tokens", "cacheReadTokens") ??
+      measured(
+        "gen_ai.usage.details.cache_read_input_tokens",
+        "cacheReadTokens"
+      ) ??
       measured("agentic.usage.cache_read_tokens", "cacheReadTokens"),
     cacheCreationTokens:
       measured(
@@ -160,14 +199,21 @@ export function extractReportedSpanUsage(
         "cacheCreationTokens"
       ) ??
       measured(
+        "gen_ai.usage.cache_write.input_tokens",
+        "cacheCreationTokens"
+      ) ??
+      measured(
         "gen_ai.usage.cache_creation_input_tokens",
         "cacheCreationTokens"
       ) ??
       measured(
-        "gen_ai.usage.cache_write.input_tokens",
+        "gen_ai.usage.cache_write_input_tokens",
         "cacheCreationTokens"
       ) ??
-      measured("gen_ai.usage.cache_write_input_tokens", "cacheCreationTokens"),
+      measured(
+        "gen_ai.usage.details.cache_creation_input_tokens",
+        "cacheCreationTokens"
+      ),
   }
 }
 
@@ -242,14 +288,17 @@ export function extractSpanUsage(
     outputTokens,
     totalTokens: declaredTotal ?? inputTokens + outputTokens,
     cacheReadTokens:
-      attrNumber(attrs, "gen_ai.usage.cache_read.input_tokens") ||
-      attrNumber(attrs, "gen_ai.usage.cache_read_input_tokens") ||
+      reportedNumber(attrs, "gen_ai.usage.cache_read.input_tokens") ??
+      reportedNumber(attrs, "gen_ai.usage.input_cached_tokens") ??
+      reportedNumber(attrs, "gen_ai.usage.cache_read_input_tokens") ??
+      reportedNumber(attrs, "gen_ai.usage.details.cache_read_input_tokens") ??
       attrNumber(attrs, "agentic.usage.cache_read_tokens"),
     cacheCreationTokens:
       reportedNumber(attrs, "gen_ai.usage.cache_creation.input_tokens") ??
-      reportedNumber(attrs, "gen_ai.usage.cache_creation_input_tokens") ??
       reportedNumber(attrs, "gen_ai.usage.cache_write.input_tokens") ??
-      attrNumber(attrs, "gen_ai.usage.cache_write_input_tokens"),
+      reportedNumber(attrs, "gen_ai.usage.cache_creation_input_tokens") ??
+      reportedNumber(attrs, "gen_ai.usage.cache_write_input_tokens") ??
+      attrNumber(attrs, "gen_ai.usage.details.cache_creation_input_tokens"),
   }
 }
 
