@@ -62,7 +62,7 @@ canonical_doc: docs/projection/trace-contract.md
 ```yaml
 record_id: projection/projector-architecture@20261009-1345
 decision_status: superseded
-implementation_status: implemented
+implementation_status: retired
 proposed_at: 2026-10-09T13:45+08:00
 decided_at: 2026-10-09T13:45+08:00
 implemented_at: 2026-10-09T13:45+08:00
@@ -169,11 +169,11 @@ canonical_doc: docs/projection/trace-contract.md
 
 ```yaml
 record_id: projection/projector-architecture@20261010-1409
-decision_status: accepted
-implementation_status: not_started
+decision_status: superseded
+implementation_status: retired
 proposed_at: 2026-10-10T14:09+08:00
 decided_at: 2026-10-10T14:12+08:00
-implemented_at: null
+implemented_at: 2026-10-10T14:12+08:00
 supersedes:
   - projection/projector-architecture@20261010-0350
 related_records:
@@ -279,3 +279,115 @@ langfuse-sdk 从无专用 mapper 变为既有 Framework mapper，目录及变量
 
 已接受。显式 alias、相关回归测试与当前行为文档已落地，ADR index/check 已通过。真实平台已读取
 官方 SDK 原始来源，并完成专项目录、试跑及正式任务执行；页面证据和本阶段资源清理仍在收尾。
+
+## projection-projector-architecture@20261230-1132
+
+**显式接通 LoongSuite runtime 与既有 Framework 事实映射**
+
+```yaml
+record_id: projection/projector-architecture@20261230-1132
+decision_status: accepted
+implementation_status: implemented
+proposed_at: 2026-12-30T11:32+08:00
+decided_at: 2026-12-30T11:32+08:00
+implemented_at: 2026-12-30T11:32+08:00
+supersedes:
+  - projection/projector-architecture@20261010-1409
+affected_objects:
+  - diagnoser
+  - executor
+  - trace-retrieval
+  - diagnosis-record
+canonical_doc: docs/projection/trace-contract.md
+```
+
+### 背景
+
+LoongSuite Framework 接入把自定义 Agent 项目注册为独立 product=loongsuite、
+AgentTypeConfig.runtime_type=loongsuite，并以 SigNoz 为存储后端。Django 的可信 Dataset builder 原样
+传递该 runtime，页面使用共享 FrameworkDashboard。AgentLens 的 FrameworkProjector 已拥有所需
+GenAI、LangChain 与工具/工作流事实映射，但显式 registry 仍只声明 langchain、langgraph、deepagents、
+deep-agents 与 langfuse-sdk。
+
+因此需要把 loongsuite 显式声明为既有 Framework family 的生产 runtime alias，同时保留原始项目身份。
+本记录完整取代 20261010-1409 的 Projector 架构决定；新增内容仅是 loongsuite alias，不改变既有的
+Langfuse、Coding、材料门禁、执行快照或历史读取合同。
+
+### 决策
+
+- 继续以不可变 ProjectorDefinition 与显式 BUILTIN_PROJECTORS 清单拥有 family、canonical runtime、
+  runtime aliases、builtin scenarios 与 public variables。初始化校验路由唯一、定义与实现一致、实现
+  类型有效、变量合法，以及单 family 文本/图片根不重叠；不使用装饰器或 import 副作用注册。
+- 活动 family 仍仅 Coding 与 Framework。Coding canonical cc 及其 aliases、common/coding 场景不变。
+  Framework canonical langchain，aliases 明确为 langgraph、deepagents、deep-agents、langfuse-sdk、
+  loongsuite，且仅声明 common 场景。Common 是 scene，不是 runtime fallback。loongsuite 使用同一个
+  FrameworkProjector 实例与既有事实/变量合同，不建立重复实现，不改变 canonical runtime。
+- loongsuite 是 LoongSuite Framework 项目由 AgentTypeConfig 给出的确切 runtime，不是“任意写入
+  SigNoz 或 product=loongsuite 的 Agent”。不依据 product 名称、span 内容、框架 tags 或成功状态猜测
+  runtime；Django 继续按 AgentTypeConfig 构造可信 Dataset，catalog、Trial、Job freeze/restore 与
+  Runner 均通过统一 registry 解析该 alias。保留外层 Trace.runtime_type=loongsuite，不重写成
+  langchain，不改已保存资源或原始 spans。
+- Coding 一 Trace 一个确认 CHAT anchor；多 anchor/结构歧义不拆分、不静默取第一。Framework 要求
+  唯一原始请求 root，保留明确 application 请求/输出入口、已知 SDK 消息角色及父 generation 来源
+  边界；tool 下子 Agent generation 不提升为父 final。缺文本仍可形成结构投影，每 Diagnoser 独立
+  判断材料；结构或解码 fault 不冒充材料不足。
+- 共享 contracts/models/registry/service/serialization/expression 与已知 GenAI、Langfuse、LangChain、
+  Relay shape 映射保留，不建立任意 FieldExtractor 或字段猜测。SDK adapter 使用副本，不修改 raw
+  spans；SourceReference 继续指向原始唯一 span/实际 leaf 或 ingest 已记录的原字段 alias，Trace ID、
+  Span ID、parent、clock、call identity 与未知字段原样保留。投影不承载裁决，serialization 单向有界。
+- LoongSuite 继续使用 Framework 的显式语义优先级、缺失与未知边界和用量解释。显式 operation 优先于
+  span kind；缺少可识别操作或语义 kind 的原始 span 保持 SPAN，不按框架名猜测为模型或工具调用。
+  已知总 Token 优先，缺失时仅在输入与输出均已知时相加；缓存与推理 Token 是明细，不重复累加入总量。
+  工具执行结果未声明成功或失败证据时保持未知，不因 runtime alias 自动判为成功。
+- 新 alias 只声明既有映射可供选择，不证明每条 Trace 采集完整或适合每项检查。保持 runtime-facts 与
+  specialist-material-policy 的当前请求/final、真实同容器历史、必要非文本、遮蔽、尺寸、政策、模型与
+  引用门禁；完整查询不等于采集完整。合法缺失/遮蔽/不支持/超界零 Judge SKIP，query/source/structure/
+  decode/projection/config/Judge/protocol fault FAILED；不会通过 runtime alias 提升未知材料为 GOOD。
+- 退役 Projector 不再注册或用于新投影。对应与未知 runtime 保留原 runtime 字符串、raw spans 和 CUSTOM
+  raw 表达式；需要 typed facts 的 BUILTIN/Specialist 显示 mapping unavailable，不套 replacement family。
+  signoz 与 generic unknown 均不加入 Framework aliases；其它接入缺口另行记录与评审。
+- 旧 Record JSON 按已保存事实读取，不重投影，不需要退役类型；前端历史展示保持。共享 factory 使用
+  现役 Projection/Coding/Framework；usage、cancel、sort 与 rescue 覆盖保留。添加 alias 不改旧资源或历史。
+
+### 保持不变
+
+既有 Coding/Framework 与 Langfuse aliases 的来源事实、场景、公开变量、缺失/未知边界及 raw Trace 身份
+不变；scope replay、usage known zero/null、default Core 集合、专项独立身份/预算/政策/CAS、CUSTOM raw、
+历史读取和所有最终用户授权合同不变。四项缺义务/主体/必须消费/可得性事实映射的专项仍不可选择，
+不因本 alias 变成可用。未知 runtime、退役 runtime 和 signoz 不获得新的 typed fallback。项目选择器、
+ingest 权限及 AgentLens 数据集的项目级隔离不由该投影 alias 决定，也不因添加 alias 而放宽。
+
+### 影响与风险
+
+AgentLens 对 runtime=loongsuite 的受控 Dataset 可进入既有 Framework 投影，不再显示
+runtime_mapping_unavailable；目录及变量发现会显示该 family 已支持的能力。只具有 raw SDK 载体但缺
+必要语义材料的 LoongSuite Trace 仍可能 SKIP 或 FAILED。该 alias 不证明所有 LoongSuite 框架、版本或
+自定义模型都完整上报，也不能把一次成功导出、节点计数或 FakeJudge 结果当作 Judge 准确性或所有语义
+等价的证明。若在已激活环境变更执行语义，应按 execution-snapshot 的兼容/排空合同处理。
+
+### 备选方案
+
+- Django 或客户端把 loongsuite 改写为 langchain：拒绝。会改变项目身份并掩盖实际原始 runtime，
+  也无法保证 catalog、Trial、freeze/restore 和 legacy Runner 使用同一路由。
+- 为 LoongSuite 新建独立 Projector 或复制 Framework 映射：拒绝。现有字段与事实合同相同，重复实现
+  会增加两份语义漂移与维护成本。
+- 把所有 product=loongsuite、所有 SigNoz Trace 或未知 runtime 自动套用 Framework：拒绝。只有受控
+  Dataset 声明的确切 runtime 才可解析该 alias，未知来源不获得隐式 fallback。
+
+### 验证
+
+- Registry 验证 loongsuite 与 langfuse-sdk、langchain、langgraph、deepagents、deep-agents 一样唯一
+  指向同一个 FrameworkProjector，scenarios 仅 common，公开变量相同；保留碰撞、变量、退役 runtime、
+  unknown 与 signoz 反例。
+- 共享投影测试使用 runtime=loongsuite 的原始 SDK 形状，核对模型、工具、工作流和父子关系；覆盖显式
+  operation 优先、未知 operation 保持 SPAN、Token 总量与分项以及对未知工具状态的保守处理，不预改
+  runtime 或伪造 canonical fields。
+- Django 以 AgentTypeConfig runtime=loongsuite、product=loongsuite 的受控接入确认可信 Dataset 原样
+  传递 runtime，并保持 datasource product、Space 和用户限制；旧 runtime 与历史资源不变。
+- ADR index/check 与投影定向测试通过；真实 Collector、SigNoz、页面和 AgentLens 执行证据与未覆盖
+  的框架/场景分别记录，不将单个框架的结果外推到全部 LoongSuite 集成。
+
+### 实施说明
+
+已接受并实现。显式 loongsuite alias、投影测试、当前行为文档与共享合同已落地；ADR index/check 通过。
+真实项目隔离仍按独立缺陷跟踪，不因本 alias 上线而视为已验证或解决。

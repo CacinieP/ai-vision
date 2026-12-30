@@ -39,6 +39,7 @@ scope: Diagnostic candidate queries, full Trace retrieval, and detail replay
 | Executor → Trace Retrieval | [executor/pre-evaluation@20260902-1729](../executor/pre-evaluation.md#executor-pre-evaluation20260902-1729) | pre-evaluate 支持诊断器局部跳过 |
 | Projection → Trace Retrieval | [projection/projector-architecture@20261010-0350](../projection/projector-architecture.md#projection-projector-architecture20261010-0350) | 保留现役通用投影与原始 CUSTOM 路径 |
 | Projection → Trace Retrieval | [projection/projector-architecture@20261010-1409](../projection/projector-architecture.md#projection-projector-architecture20261010-1409) | 显式接通 Langfuse SDK runtime 与既有 Framework 事实映射 |
+| Projection → Trace Retrieval | [projection/projector-architecture@20261230-1132](../projection/projector-architecture.md#projection-projector-architecture20261230-1132) | 显式接通 LoongSuite runtime 与既有 Framework 事实映射 |
 | Security → Trace Retrieval | [security/authorization-boundary@20261010-0350](../security/authorization-boundary.md#security-authorization-boundary20261010-0350) | 保持 Django 最终用户授权；专项与 owned CLI 显式授权 |
 | Task Runner → Trace Retrieval | [task-runner/execution-pipeline@20260823-0234](../task-runner/execution-pipeline.md#task-runner-execution-pipeline20260823-0234) | Runner 按固定流水线共享数据与 Executor |
 | Task Runner → Trace Retrieval | [task-runner/execution-pipeline@20260823-1933](../task-runner/execution-pipeline.md#task-runner-execution-pipeline20260823-1933) | Runner 统一收口 DiagnosisResult 与记录生命周期 |

@@ -14,7 +14,7 @@ Trace 语义投影、运行时事实和 Prompt 变量。本文件维护对象范
 | 决策主题 | 目标决策 | 当前已实施决策 |
 |---|---|---|
 | [image-attachments](image-attachments.md) | [projection/image-attachments@20261010-0350](image-attachments.md#projection-image-attachments20261010-0350) | - |
-| [projector-architecture](projector-architecture.md) | [projection/projector-architecture@20261010-1409](projector-architecture.md#projection-projector-architecture20261010-1409) | [projection/projector-architecture@20261009-1345](projector-architecture.md#projection-projector-architecture20261009-1345) |
+| [projector-architecture](projector-architecture.md) | [projection/projector-architecture@20261230-1132](projector-architecture.md#projection-projector-architecture20261230-1132) | [projection/projector-architecture@20261230-1132](projector-architecture.md#projection-projector-architecture20261230-1132) |
 | [prompt-variables](prompt-variables.md) | [projection/prompt-variables@20261010-0350](prompt-variables.md#projection-prompt-variables20261010-0350) | [projection/prompt-variables@20260823-0234](prompt-variables.md#projection-prompt-variables20260823-0234) |
 | [runtime-facts](runtime-facts.md) | [projection/runtime-facts@20261010-0350](runtime-facts.md#projection-runtime-facts20261010-0350) | [projection/runtime-facts@20261009-1515](runtime-facts.md#projection-runtime-facts20261009-1515) |
 <!-- adr-index:end -->

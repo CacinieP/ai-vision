@@ -44,6 +44,7 @@ Trace 级诊断记录、保存策略与查询。本文件维护对象范围；�
 | Metric Result → Diagnosis Record | [metric-result/fact-model@20260823-1933](../metric-result/fact-model.md#metric-result-fact-model20260823-1933) | 以 Metric 保存最小单指标诊断事实 |
 | Projection → Diagnosis Record | [projection/projector-architecture@20261010-0350](../projection/projector-architecture.md#projection-projector-architecture20261010-0350) | 保留现役通用投影与原始 CUSTOM 路径 |
 | Projection → Diagnosis Record | [projection/projector-architecture@20261010-1409](../projection/projector-architecture.md#projection-projector-architecture20261010-1409) | 显式接通 Langfuse SDK runtime 与既有 Framework 事实映射 |
+| Projection → Diagnosis Record | [projection/projector-architecture@20261230-1132](../projection/projector-architecture.md#projection-projector-architecture20261230-1132) | 显式接通 LoongSuite runtime 与既有 Framework 事实映射 |
 | Sandbox Execution → Diagnosis Record | [sandbox-execution/input-transport@20261104-1500](../sandbox-execution/input-transport.md#sandbox-execution-input-transport20261104-1500) | Preflight complete input and stream across the provider message boundary |
 | Security → Diagnosis Record | [security/authorization-boundary@20260823-0234](../security/authorization-boundary.md#security-authorization-boundary20260823-0234) | AgentLens 不承担最终用户与 owner 授权 |
 | Security → Diagnosis Record | [security/private-check-policy@20261010-0350](../security/private-check-policy.md#security-private-check-policy20261010-0350) | 私密政策内部执行冻结；公共 DTO 与新 Record 不回显 marker |

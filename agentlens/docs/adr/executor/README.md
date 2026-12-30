@@ -68,6 +68,7 @@ scope: Execution plugin contracts, pre-evaluation, and result parsing
 | Projection → Executor | [projection/projector-architecture@20261009-1345](../projection/projector-architecture.md#projection-projector-architecture20261009-1345) | Projection Projector 架构：完整材料与独立跳过 |
 | Projection → Executor | [projection/projector-architecture@20261010-0350](../projection/projector-architecture.md#projection-projector-architecture20261010-0350) | 保留现役通用投影与原始 CUSTOM 路径 |
 | Projection → Executor | [projection/projector-architecture@20261010-1409](../projection/projector-architecture.md#projection-projector-architecture20261010-1409) | 显式接通 Langfuse SDK runtime 与既有 Framework 事实映射 |
+| Projection → Executor | [projection/projector-architecture@20261230-1132](../projection/projector-architecture.md#projection-projector-architecture20261230-1132) | 显式接通 LoongSuite runtime 与既有 Framework 事实映射 |
 | Projection → Executor | [projection/prompt-variables@20260823-0234](../projection/prompt-variables.md#projection-prompt-variables20260823-0234) | 按变量根统一解析 Prompt 变量 |
 | Projection → Executor | [projection/prompt-variables@20261010-0350](../projection/prompt-variables.md#projection-prompt-variables20261010-0350) | 保留 raw 表达式与当前注册的公开变量 |
 | Projection → Executor | [projection/runtime-facts@20260823-0234](../projection/runtime-facts.md#projection-runtime-facts20260823-0234) | Projection 只表达可由 Trace 证实的运行时事实 |
