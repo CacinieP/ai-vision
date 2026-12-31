@@ -9,6 +9,7 @@ from apps.core.models import Insight
 from apps.core.services.insight_source import MAX_SAMPLE_SIZE
 from apps.core.services.insights import (
     InsightError,
+    atomic_insight_snapshot,
     authorize,
     calendar_window,
     change_state,
@@ -226,8 +227,10 @@ class InsightRunListView(InsightView):
 
 
 class InsightDetailView(InsightView):
+    @atomic_insight_snapshot
     def get(self, request, space_id, uuid):
-        return success_response(_public(self._get(uuid), detail=True))
+        # Hold the same report lock as publication until evidence is materialized.
+        return success_response(_public(self._get(uuid, lock=True), detail=True))
 
     @transaction.atomic
     def patch(self, request, space_id, uuid):

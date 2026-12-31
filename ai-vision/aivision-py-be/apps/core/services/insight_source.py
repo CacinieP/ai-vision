@@ -1,5 +1,7 @@
 """Sample bounded native Trace pages for an already authorized Agent."""
 
+import json
+
 from requests.exceptions import RequestException
 
 from apps.core.services.observation_subject_service import ObservationSubjectError
@@ -9,7 +11,6 @@ from apps.core.services.trace_query_service import (
     get_default_trace_query_service,
 )
 from apps.core.trace_query.memory_budget import query_memory_scope
-from apps.core.trace_query.native_projection import message_content
 
 MAX_SAMPLE_SIZE = 500
 PAGE_SIZE = 100
@@ -32,8 +33,18 @@ def _sample(row):
     status = row.get("status_code")
 
     def body(field):
-        value = message_content(preview[field]) or ""
-        if not value.strip() and preview.get(field + "MediaOmitted"):
+        raw = preview[field]
+        if not raw:
+            return "[redacted]" if preview[field + "Truncated"] else ""
+        envelope = json.loads(raw)
+        if not isinstance(envelope, dict) or not isinstance(
+            envelope.get("content"), str
+        ):
+            raise InsightSourceError()
+        if envelope.get("directionMismatch"):
+            return "[redacted]"
+        value = envelope["content"]
+        if not value.strip() and preview[field + "Truncated"]:
             return "[redacted]"
         return value
 
@@ -43,13 +54,7 @@ def _sample(row):
         "end_ms": int(end_ns) // 1_000_000 if end_ns is not None else start_ms,
         "input": body("input"),
         "output": body("output"),
-        "truncated": (
-            preview["inputTruncated"]
-            or preview["outputTruncated"]
-            or bool(
-                preview.get("inputMediaOmitted") or preview.get("outputMediaOmitted")
-            )
-        ),
+        "truncated": preview["inputTruncated"] or preview["outputTruncated"],
         "is_error": status == 2 if status is not None else None,
         "duration_ms": row.get("duration_ms"),
         "total_tokens": row.get("total_tokens"),

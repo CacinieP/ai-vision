@@ -60,13 +60,18 @@ the provider can still incur charges.
   and saved labels. Only problem and usage grouping receive root error
   indicators. The worker reads visible message bodies before excerpting
   and excludes internal reasoning, tool arguments
-  and unrecognized structured blocks. A masked request or reply with no
+  and unrecognized structured blocks. A message attributed to the wrong
+  speaker cannot establish a request or an answer. Omitted media on the
+  selected turn makes a preview ineligible for exact comparisons. A masked
+  request or reply with no
   visible content yields an unknown outcome and no inferred explanation.
   Common secrets and identifiers are
   masked heuristically. Text can still contain sensitive data. Only choose
-  a provider approved for that data. The connection UUID follows subsequent
-  edits to the connection. Use a new UUID to force a fresh evaluation after
-  changing the model. In-place edits cannot invalidate an existing decision.
+  a provider approved for that data. Changing the assessor's model name or
+  endpoint invalidates both published and pending judgments for that route.
+  The connection service does not expose a credential revision. Use a new
+  connection for changes that keep both fields identical but switch the
+  served model, such as changing the provider account behind a model alias.
 - The [analysis service](../aivision-py-be/apps/core/services/insight_analysis.py)
   validates one assignment per target. The first batch with targets builds
   up to ten topics and thirty subtopics. Later batches reuse the saved labels
@@ -161,8 +166,10 @@ fields of a negative report with investigation enabled are as follows.
 The API still accepts sparse node assignments for existing clients. Usage
 reports accept only `discover` and `classify`. Assignments for `plan` or
 `review` require investigation. When copying a report, the form asks the
-user to reset any custom routing it cannot represent. The original report
-keeps its configuration. Copies require fresh consent for investigation and
+user to reset any custom routing it cannot represent. If re-enabling
+investigation changes the effective review model, including a default
+inherited from the main model, the copy requires explicit confirmation.
+The original report keeps its configuration. Copies require fresh consent for investigation and
 execution recording.
 
 Use connections approved for the data each model receives. An unavailable
@@ -171,10 +178,29 @@ Recorded model spans identify the connection used for each call. Changing
 only the main model preserves shared judgments when the separate judgment
 connection stays the same.
 
+The platform's model connection references include an aggregate
+`insight_count` for the Space. Each dependent report counts once across
+the main connection and all node assignments. The response omits personal
+report titles, owners and evidence. Deletion returns HTTP 409 while a
+queued, running, scheduled, paused or retryable report still depends on
+the connection. To switch connections, the owner can pause a schedule,
+copy the report with a replacement, verify the new report and delete the
+old one. Deleting a report also deletes its evidence and execution history.
+Completed one-time reports can remain. If access to the Space or Agent has
+been revoked, the owner needs access restored before managing their reports.
+The dependency check cannot coordinate with direct changes outside the
+platform or with a new submission arriving during deletion.
+
 ### One decision per task
 
 The [decision lookup](../aivision-py-be/apps/core/services/insight_decisions.py)
 uses the same owner, Space, Agent, effective assessment connection UUID and Trace ID.
+Before reuse, the worker reads the scoped connection and includes a keyed
+digest of its endpoint and model name. It checks the route again after
+each assessment batch. Unavailable metadata or a changed route stops the
+window before those judgments can be checkpointed. These metadata reads
+do not invoke the model. Renaming or revalidating a connection preserves
+the judgment identity.
 The keyed digest also covers the preview input, output, error flag,
 truncation flag and judgment version. It omits the report question,
 direction, schedule and recording preference. Change the version when the
@@ -187,9 +213,14 @@ Deleting the last report with a decision removes it from lookup.
 
 Only published outcomes and reasons may be shared between jobs. Concurrent
 cold starts may both call the model. The worker serializes publication
-per Agent, keeps the first reason for an identical outcome, and rejects
-a conflicting outcome without advancing the cursor. An explicit retry
-can then reuse the published decision.
+per Agent, reads existing decisions under lock, keeps the first reason for
+an identical outcome, and rejects a conflicting outcome without advancing
+the cursor. An explicit retry can then reuse the published decision.
+If OceanBase aborts a lock waiter with serialization error 6235, the worker
+retries the publication transaction once with the original claim and a
+fresh snapshot. This does not rerun the graph. Detail reads hold the report
+lock while loading the evidence so the counters, topics and evidence refer
+to the same publication.
 
 Before the first topic call, the worker saves validated new decisions for
 this window on the job under the current claim and source deletion fence.
@@ -614,6 +645,23 @@ four later examples include one known and one new pattern in each direction.
 The API tests simulate sampling and the model transport. Browser tests use
 API fixtures. Neither test sends data to an external provider or measures
 model quality.
+
+The [publication regression tests](../aivision-py-be/apps/core/tests/test_insight_publication.py)
+run in the database CI jobs. Two separate sessions use `REPEATABLE READ`
+to exercise contradictory outcomes and matching outcomes with different
+reasons. A third test races a detail read against publication. Only graph
+output is simulated in the publication races. SQLite skips these row-lock
+tests. To run them against an isolated OceanBase CE instance from the
+repository root with the backend environment installed, run
+
+```sh
+python=ai-vision/aivision-py-be/.venv/bin/python
+export AIVISION_E2E_DB_IMAGES_JSON="$(PYTHONPATH=scripts/ci "$python" -c 'import json, release_assets; print(json.dumps(release_assets.DATABASES))')"
+"$python" ai-vision/agent-plugins/tests/framework_e2e/docker_database.py \
+  --backend oceanbase --out "$(mktemp -d)/results" --backend-tests . \
+  --python "$python" \
+  --backend-test-label apps.core.tests.test_insight_publication
+```
 
 The [offline benchmark](../aivision-py-be/apps/core/tests/insight_benchmark.py)
 provides 49 deterministic cases from twelve domains and a 16-row

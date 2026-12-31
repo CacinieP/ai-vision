@@ -101,46 +101,50 @@ def _message_text(message):
     if message.get("parts") not in (None, "", []):
         parts_text = _content_text(message.get("parts"))
         if parts_text is not None:
-            return parts_text
+            content_text = parts_text
+    if content_text == "" and any(key in message for key in ("tool_calls", "function_call", "refusal")):
+        return None
     return content_text
 
 
-def message_content(raw):
-    """Unbounded counterpart of the list's existing extractMessageContent.
-
-    Preserve its last-message and observe(args) selection before truncating;
-    slicing serialized history first produces invalid JSON and exposes a
-    system-message prefix instead of the same message shown by legacy IO.
-    """
+def _select_message(raw):
+    """Return the display text and the selected source before roles or media are lost."""
     try:
         value = json.loads(raw)
-    except (ValueError, TypeError):
-        return raw
+    except (ValueError, TypeError, RecursionError):
+        return raw, None
     if isinstance(value, list) and value:
         last = value[-1]
         text = _message_text(last)
-        if text is not None and (text != "" or not any(key in last for key in ("tool_calls", "function_call", "refusal"))):
-            return text
+        # A list of media/text blocks is one body. A conversation contributes
+        # only its terminal message, even if that message has no visible text.
+        selected = last if any(isinstance(item, dict) and "role" in item for item in value) else value
+        return text if text is not None else raw, selected
     if isinstance(value, dict):
         text = _message_text(value)
-        if text is not None and (text != "" or not any(key in value for key in ("tool_calls", "function_call", "refusal"))):
-            return text
+        if text is not None:
+            return text, value
         if isinstance(value.get("args"), list):
             flat = [item for arg in value["args"] for item in (arg if isinstance(arg, list) else [arg])]
             visible = [arg for arg in flat if not isinstance(arg, dict) or not _internal_message(arg)]
             parts = [arg if isinstance(arg, str) else arg.get("content", "") if isinstance(arg, dict) else "" for arg in visible]
             parts = [part for part in parts if isinstance(part, str) and part]
             if parts:
-                return " › ".join(parts)
+                return " › ".join(parts), value
             if len(visible) < len(flat):
-                return "[REDACTED]"
+                return "[REDACTED]", value
         messages = value.get("messages")
         if isinstance(messages, list) and messages:
             last = messages[-1]
             text = _message_text(last)
-            if text is not None and (text != "" or not any(key in last for key in ("tool_calls", "function_call", "refusal"))):
-                return text
-    return raw
+            # Keep wrapper-level direction and attachments, not its history.
+            return text if text is not None else raw, [value, last]
+    return raw, value
+
+
+def message_content(raw):
+    """Unbounded counterpart of the list's extractMessageContent."""
+    return _select_message(raw)[0]
 
 
 _CODEX_AGENTS_INSTRUCTIONS = re.compile(
@@ -209,43 +213,84 @@ def _codex_producer(trace, field):
     return False
 
 
-def _omitted_media(raw):
-    """Check the selected message, ignoring attachments in earlier turns."""
-    if "aivision_media_error" not in raw:
-        return False
-    try:
-        value = json.loads(raw)
-    except (ValueError, RecursionError):
-        return False
-    if isinstance(value, dict) and isinstance(value.get("messages"), list):
-        value = value["messages"]
-    if isinstance(value, list) and value and isinstance(value[-1], dict) and "role" in value[-1]:
-        value = value[-1]
-    if isinstance(value, dict):
-        value = value.get("content") or value.get("parts") or value
-    blocks = value if isinstance(value, list) else [value]
-    return any(isinstance(b, dict) and b.get("type") == "aivision_media_error" for b in blocks)
+def _derived_message(trace, source, field):
+    """Recover the selected message without interpreting its literal display text."""
+    from .semantics.hermes import turn_message
+    from .semantics.primary_agent_io import primary_agent_message
+
+    observation = next((item for item in trace.get("observations", [])
+                        if item["id"] == source["spanId"]), None)
+    if observation is None:
+        return None
+    rule = source["rule"]
+    if rule.startswith("primary_agent_"):
+        return primary_agent_message(observation["attributes"], field)
+    if rule.startswith("hermes_turn_"):
+        return turn_message(observation["attributes"], field)
+    if rule.startswith("pilot_"):
+        # Pilot selects only a terminal message from the recorded turn list.
+        messages = observation.get(field)
+        if isinstance(messages, str):
+            try:
+                messages = json.loads(messages)
+            except (ValueError, RecursionError):
+                return None
+        return messages[-1] if isinstance(messages, list) and messages else None
+    return None
+
+
+def _preview_loss(selected, *, user_input):
+    """Inspect the selected turn, including siblings of a displayed caption."""
+    from .content import ATTACHMENT_ENVELOPES
+
+    wrong_roles = ("assistant", "model", "ai", "tool") if user_input else ("user", "human")
+    wrong_types = ("output_text", "ai", "tool") if user_input else ("input_text", "human")
+    omitted = mismatch = False
+    pending = [selected]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, dict):
+            role = str(item.get("role") or "").strip().casefold()
+            kind = str(item.get("type") or "").strip().casefold()
+            omitted |= kind == "aivision_media_error"
+            mismatch |= role in wrong_roles or kind in wrong_types
+            # _select_message already chose the terminal item in 'messages'.
+            pending.extend(item[key] for key in ("content", "parts", "args", *ATTACHMENT_ENVELOPES)
+                           if key in item)
+    return omitted, mismatch
 
 
 def _display_preview(
-    value, *, user_input=False, literal=False, strip_codex_wrappers=False
+    value, *, user_input=None, literal=False, source_message=None, strip_codex_wrappers=False
 ):
     from .media_visibility import redact_trace_media
 
     # Filter complete values before slicing: truncated serialized media cannot
     # be parsed by the final reader-permission filter. Keep canonical IO intact.
     raw = io_text(redact_trace_media(value))
-    if raw in (None, ""):
-        return raw, False, False
-    # Captions alone cannot distinguish requests with different attachments.
-    # Preserve that loss separately from text truncation, without media IDs.
-    omitted = _omitted_media(raw)
-    display = raw if literal else message_content(raw)
+    if raw in (None, "") and source_message is None:
+        return raw, False
+    display, selected = (raw, redact_trace_media(source_message)) if literal else _select_message(raw)
+    # Operation previews are display-only. For derived Trace IO, inspect the
+    # selected source since its canonical text no longer contains attachments.
+    omitted = mismatch = False
+    if user_input is not None and selected is not None:
+        omitted, mismatch = _preview_loss(selected, user_input=user_input)
     if user_input and strip_codex_wrappers:
         display = _strip_codex_wrappers(display)
     if display == "":
-        return "", False, omitted
-    encode = lambda count: json.dumps({"content": display[:count]}, ensure_ascii=False, separators=(",", ":"))
+        return "", omitted or mismatch
+
+    def encode(count):
+        # The v2 storage contract rejects additional top-level preview fields.
+        # Mark only this generated envelope, never the user's nested JSON.
+        envelope = {"content": display[:count]}
+        if mismatch:
+            envelope["directionMismatch"] = True
+        return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+
     # Keep a complete message object so the frontend extracts once, including
     # when the selected user's text itself happens to be valid JSON.
     low, high = 0, min(len(display), PREVIEW_CHARS)
@@ -255,7 +300,7 @@ def _display_preview(
             low = middle
         else:
             high = middle - 1
-    return encode(low), low < len(display), omitted
+    return encode(low), omitted or low < len(display)
 
 
 def io_preview(trace):
@@ -276,6 +321,7 @@ def io_preview(trace):
             trace[field],
             user_input=field == "input",
             literal=sources[field] is not None,
+            source_message=_derived_message(trace, sources[field], field) if sources[field] else None,
             strip_codex_wrappers=field == "input" and _codex_producer(trace, field),
         )
         for field in ("input", "output")
@@ -286,5 +332,4 @@ def io_preview(trace):
                if trace.get("rootSelectionReason") == "hermes_turn" else {}),
             **{field: value[0] for field, value in values.items()},
             **{field + "Truncated": value[1] for field, value in values.items()},
-            **{field + "MediaOmitted": True for field, value in values.items() if value[2]},
             "inputSource": sources["input"], "outputSource": sources["output"]}

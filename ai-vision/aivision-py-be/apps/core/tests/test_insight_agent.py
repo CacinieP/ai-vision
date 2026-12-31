@@ -63,6 +63,11 @@ class InsightAgentTests(TestCase):
         )
 
     def setUp(self):
+        self.enterContext(
+            patch(
+                "apps.core.services.insights.assessor_revision", return_value="fixture"
+            )
+        )
         self.client = APIClient()
         self.client.force_authenticate(user=self.user)
         self.base = f"/api/v1/spaces/{self.space.uuid}/insights"

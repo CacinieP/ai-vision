@@ -83,6 +83,11 @@ class InsightScenarioTests(TransactionTestCase):
     # commit so the worker and subsequent API requests can reconnect.
 
     def setUp(self):
+        self.enterContext(
+            patch(
+                "apps.core.services.insights.assessor_revision", return_value="fixture"
+            )
+        )
         user = create_local_user("sales")
         space = Space.objects.create(name="Sales", type=1, creator=user)
         create_test_space_member(space=space, user=user, role=1)

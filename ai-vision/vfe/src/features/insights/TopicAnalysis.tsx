@@ -108,6 +108,8 @@ function LoadError({
   )
 }
 
+const REPORT_PAGE_SIZE = 20
+
 function Reports({
   scope,
   page,
@@ -129,6 +131,13 @@ function Reports({
     retry: false,
     refetchInterval: (q) => (q.state.data?.items.some(busy) ? 3000 : 30000),
   })
+  // Deleting a report (here or in another tab) can remove the current page.
+  const lastPage = list.isSuccess
+    ? Math.max(1, Math.ceil(list.data.total / REPORT_PAGE_SIZE))
+    : page
+  useEffect(() => {
+    if (page > lastPage) changePage(lastPage)
+  }, [page, lastPage, changePage])
   const examples = [
     { key: "failure", icon: CircleAlert, direction: "negative" },
     { key: "practice", icon: CircleCheck, direction: "positive" },
@@ -153,7 +162,7 @@ function Reports({
           {t("insights.create")}
         </Button>
       </header>
-      {list.isPending ? (
+      {list.isPending || page > lastPage ? (
         <p role="status" className="py-10 text-center text-muted-foreground">
           {t("common.loading")}
         </p>
@@ -252,7 +261,7 @@ function Reports({
               ))}
             </div>
           )}
-          {(page > 1 || list.data.total > 20) && (
+          {lastPage > 1 && (
             <div className="mt-5 flex items-center justify-end gap-3 text-sm">
               <Button
                 variant="outline"
@@ -266,7 +275,7 @@ function Reports({
               <Button
                 variant="outline"
                 size="sm"
-                disabled={page * 20 >= list.data.total}
+                disabled={page >= lastPage}
                 onClick={() => changePage(page + 1)}
               >
                 {t("common.next")}

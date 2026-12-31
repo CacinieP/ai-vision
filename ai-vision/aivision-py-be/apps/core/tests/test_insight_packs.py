@@ -116,6 +116,11 @@ def response_for(evidence, summary):
 )
 class InsightPackTests(TestCase):
     def setUp(self):
+        self.enterContext(
+            patch(
+                "apps.core.services.insights.assessor_revision", return_value="fixture"
+            )
+        )
         self.user = create_local_user("demo")
         self.space = Space.objects.create(name="Demo", type=1, creator=self.user)
         create_test_space_member(space=self.space, user=self.user, role=1)

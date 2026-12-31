@@ -28,6 +28,7 @@ const field =
   "mt-1.5 block w-full min-w-0 rounded-lg border border-input bg-background px-2.5 py-2 text-sm font-normal focus-visible:ring-2 focus-visible:ring-ring"
 const intervals = [15, 60, 1440]
 const windows = [1, 7, 14, 30]
+const sampleSizes = [10, 20, 40, 50, 100, 500]
 
 export function AnalysisDialog({
   scope,
@@ -66,6 +67,11 @@ export function AnalysisDialog({
   const limit =
     manualLimit ??
     (calendar === "yesterday" ? 100 : calendar === "previous_week" ? 500 : 20)
+  // Copies can carry any API-supported size. Keep it selectable even after a preset change.
+  const sizes =
+    initial.sample_size && !sampleSizes.includes(initial.sample_size)
+      ? [...sampleSizes, initial.sample_size].sort((a, b) => a - b)
+      : sampleSizes
   const [errors, setErrors] = useState(initial.errors_only ?? false)
   // Consent applies to one report, including its scheduled batches, never to copies.
   const [recordExecution, setRecordExecution] = useState(false)
@@ -112,9 +118,20 @@ export function AnalysisDialog({
       id &&
       id !== initial.model_connection_uuid &&
       step !== "assess" &&
-      !(step === "review" && id === saved.assess)
+      step !== "review" &&
+      (step !== "plan" || review)
   )
-  const needsConfirmation = legacy.length > 0
+  // The API defaults review to the main model. The two-model form sends
+  // evidence to the assessment model when one is selected.
+  const previousReviewer =
+    saved.review ??
+    (initial.investigate ? initial.model_connection_uuid : undefined)
+  const reviewer = judge || model
+  const changedReviewer =
+    review && previousReviewer && previousReviewer !== reviewer
+      ? options.find((item) => item.uuid === reviewer)
+      : undefined
+  const needsConfirmation = legacy.length > 0 || !!changedReviewer
   const canRun =
     !!question.trim() &&
     available(model) &&
@@ -391,7 +408,7 @@ export function AnalysisDialog({
                   value={limit}
                   onChange={(e) => setManualLimit(Number(e.target.value))}
                 >
-                  {[10, 20, 40, 50, 100, 500].map((n) => (
+                  {sizes.map((n) => (
                     <option value={n} key={n}>
                       {n}
                     </option>
@@ -457,13 +474,27 @@ export function AnalysisDialog({
               )}
               {needsConfirmation && models.isSuccess && (
                 <div className="space-y-2 rounded-lg border bg-muted/40 p-3">
-                  <p id="insight-legacy-models" className="text-sm">
-                    {t(
-                      legacy.some(([, id]) => !available(id))
-                        ? "insights.judgment.legacyUnavailable"
-                        : "insights.judgment.legacy"
+                  <div
+                    id="insight-legacy-models"
+                    className="text-sm wrap-anywhere"
+                  >
+                    {legacy.length > 0 && (
+                      <p>
+                        {t(
+                          legacy.some(([, id]) => !available(id))
+                            ? "insights.judgment.legacyUnavailable"
+                            : "insights.judgment.legacy"
+                        )}
+                      </p>
                     )}
-                  </p>
+                    {changedReviewer && (
+                      <p>
+                        {t("insights.judgment.reviewChange", {
+                          name: changedReviewer.name,
+                        })}
+                      </p>
+                    )}
+                  </div>
                   <label className="flex items-center gap-2 font-medium">
                     <input
                       type="checkbox"
@@ -518,7 +549,10 @@ export function AnalysisDialog({
                       className="size-4 shrink-0 accent-primary"
                       aria-describedby="insight-review-help"
                       checked={review}
-                      onChange={(event) => setInvestigate(event.target.checked)}
+                      onChange={(event) => {
+                        setInvestigate(event.target.checked)
+                        setConfirmed(false)
+                      }}
                     />
                     {t("insights.review.title")}
                   </label>

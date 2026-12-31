@@ -33,6 +33,11 @@ NOW = datetime(2026, 12, 13, 11, 30, tzinfo=BEIJING)
 )
 class CalendarReviewTests(TestCase):
     def setUp(self):
+        self.enterContext(
+            patch(
+                "apps.core.services.insights.assessor_revision", return_value="fixture"
+            )
+        )
         self.user = create_local_user("reviewer")
         self.space = Space.objects.create(name="Reviews", type=1, creator=self.user)
         create_test_space_member(space=self.space, user=self.user, role=1)

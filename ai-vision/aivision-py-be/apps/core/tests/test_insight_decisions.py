@@ -2,6 +2,7 @@
 
 import json
 from copy import copy
+from functools import partial
 
 from django.db import transaction
 from django.test import TestCase, override_settings
@@ -10,11 +11,16 @@ from django.utils.crypto import salted_hmac
 from apps.core.models import AgentTypeConfig, Insight, InsightTrace, Space
 from apps.core.services.insight_analysis import InsightAnalysisError
 from apps.core.services.insight_decisions import (
-    decision_key,
+    decision_key as make_decision_key,
+)
+from apps.core.services.insight_decisions import (
     load_decisions,
+    lock_decision_scope,
     verify_decisions,
 )
 from apps.core.tests.helpers import create_local_user, create_test_agent
+
+decision_key = partial(make_decision_key, revision="fixture")
 
 
 @override_settings(SECRET_KEY="decision-tests")
@@ -68,9 +74,9 @@ class InsightDecisionTests(TestCase):
             self.assertEqual(load_decisions(self.job, [None, ""]), {})
             verify_decisions(self.job, [legacy])
 
-    def test_previous_visibility_rules_do_not_skip_a_new_assessment(self):
+    def test_pre_revision_keys_do_not_skip_a_new_assessment(self):
         previous = salted_hmac(
-            "aivision.insight.decision.v7",
+            "aivision.insight.decision.v8",
             json.dumps(
                 [
                     self.job.space_id,
@@ -147,6 +153,7 @@ class InsightDecisionTests(TestCase):
         same = self.evidence(decision_key="a" * 64, outcome="unknown", reason="New")
         fresh = self.evidence(decision_key="b" * 64, reason="Fresh")
         with self.assertNumQueries(2):
+            lock_decision_scope(self.job, [same, fresh])
             verify_decisions(self.job, [same, fresh])
         self.assertEqual(same.reason, "Missing deliverable")
         self.assertEqual(fresh.reason, "Fresh")

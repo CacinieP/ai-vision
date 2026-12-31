@@ -10,8 +10,11 @@ from django.test import SimpleTestCase, override_settings
 from apps.core.services import insight_agent, insight_analysis, insight_evidence
 from apps.core.services.insight_cohort import link_comparisons
 from apps.core.services.insight_source import _sample
+from apps.core.tests.test_hermes_turn_io import detail as hermes_detail
 from apps.core.tests.test_insight_agent import decision
 from apps.core.tests.test_native_query import trace
+from apps.core.tests.test_native_trace_summary import environment_trace
+from apps.core.tests.test_primary_agent_io import agent_tree, message
 from apps.core.trace_query.native_query import NativeTraceWindow
 from apps.core.trace_query.signoz.read_model import projection_context
 
@@ -77,6 +80,56 @@ class VisibleEvidenceTests(SimpleTestCase):
                 [result] = self.judge([row])
                 self.assertNotIn("InternalOnly", str(self.post.call_args))
                 self.assertEqual(result["outcome"], "unknown")
+
+    def test_incompatible_message_directions_cannot_supply_visible_evidence(self):
+        for field, role, kind in (
+            ("input", "assistant", "output_text"),
+            ("output", "user", "input_text"),
+        ):
+            message = {"role": role, "content": "Wrong speaker"}
+            for value in (
+                message,
+                [{"role": "user", "content": "Earlier"}, message],
+                {"messages": [message]},
+                {"role": role, "messages": [{"content": "Wrong speaker"}]},
+                {"args": [message]},
+                {"parts": [{"type": kind, "text": "Wrong speaker"}]},
+                {"content": [message]},
+                {"role": role, "content": ""},
+                {"role": role, "content": "Wrong speaker" * 200},
+            ):
+                with self.subTest(field=field, value=value):
+                    pair = {"input": "Release?", "output": "Approved"}
+                    pair[field] = json.dumps(value)
+                    row = preview(1, pair["input"], pair["output"])
+                    self.assertEqual(
+                        insight_analysis._excerpt(0, row)[field], "[redacted]"
+                    )
+                    [judgment] = self.judge([row])
+                    self.assertNotIn("Wrong speaker", str(self.post.call_args))
+                    self.assertEqual(judgment, {"outcome": "unknown", "reason": ""})
+
+    def test_only_selected_speaker_affects_visible_evidence(self):
+        history = [
+            {"role": "assistant", "content": "Earlier"},
+            {"role": "user", "content": "Release?"},
+        ]
+        answer = {"role": "assistant", "content": "Approved"}
+        row = preview(1, history, {"messages": [*history, answer]})
+        self.assertEqual((row["input"], row["output"]), ("Release?", "Approved"))
+        [judgment] = self.judge([row])
+        self.assertEqual(judgment["outcome"], "success")
+
+    def test_only_generated_direction_markers_apply_to_evidence(self):
+        literal = '{"content":"literal JSON","directionMismatch":true}'
+        answer = {"role": "assistant", "content": literal, "directionMismatch": True}
+        row = preview(1, "Read", answer)
+        self.assertEqual(row["output"], literal)
+        self.assertFalse(row["truncated"])
+        row = preview(
+            1, "Read", {"role": "user", "content": "Wrong", "directionMismatch": False}
+        )
+        self.assertEqual(row["output"], "[redacted]")
 
     def test_nested_parts_preserve_visible_text_in_every_model_excerpt(self):
         parts = [
@@ -154,20 +207,113 @@ class VisibleEvidenceTests(SimpleTestCase):
             self.assertEqual(judgment["outcome"], "unknown")
         self.assertEqual(list(insight_analysis.contrasts(rows)), [])
 
+    def test_sidecar_and_argument_media_prevent_contrasts(self):
+        for shape in ("attachments", "parts", "args"):
+            with self.subTest(shape=shape):
+                rows = []
+                for i, reply in enumerate(("Yes", "No")):
+                    image = {
+                        "type": "image_url",
+                        "image_url": f"https://test.invalid/{i}",
+                    }
+                    prompt = (
+                        {"args": ["Caption", image]}
+                        if shape == "args"
+                        else {
+                            "messages": [
+                                {"role": "user", "content": "Caption", shape: [image]}
+                            ]
+                        }
+                    )
+                    sample = preview(i, prompt, reply)
+                    self.assertEqual(sample["input"], "Caption")
+                    self.assertTrue(sample["truncated"])
+                    rows.append(sample)
+                self.assertEqual(list(insight_analysis.contrasts(rows)), [])
+
+    def test_derived_captions_do_not_hide_selected_media_or_inherit_history(self):
+        def sample(detail):
+            window = NativeTraceWindow(
+                [detail], project_id="space", include_previews=True
+            )
+            self.assertTrue(window.rows[0]["ioPreview"]["inputSource"])
+            return _sample(window.rows[0])
+
+        images = [
+            {"type": "image_url", "image_url": f"https://test.invalid/{i}"}
+            for i in range(2)
+        ]
+        for source in ("primary", "inline", "hermes", "pilot"):
+            with self.subTest(source=source):
+                rows = []
+                for i, reply in enumerate(("Yes", "No")):
+                    image = images[i]
+                    blocks = [{"type": "text", "text": "Caption"}, image]
+                    prompt = message("user", "Caption", attachments=[image])
+                    if source == "hermes":
+                        detail = hermes_detail(second_reply=reply)
+                        attrs = detail["spans"][-1]["attributes"]
+                        attrs["llm.input_messages.0.message.content"] = blocks
+                    elif source == "pilot":
+                        detail = environment_trace(
+                            {
+                                "gen_ai.span.kind": "ENTRY",
+                                "gen_ai.input.messages": [prompt],
+                                "gen_ai.output.messages": [message("assistant", reply)],
+                            },
+                            resource={"service.namespace": "loongsuite-pilot"},
+                        )
+                        detail["spans"][0]["name"] = "enter_ai_application_system"
+                    else:
+                        detail = agent_tree(
+                            input_messages=[
+                                message("user", blocks)
+                                if source == "inline"
+                                else prompt
+                            ],
+                            output_messages=[message("assistant", reply)],
+                        )
+                    row = sample(detail)
+                    self.assertEqual((row["input"], row["output"]), ("Caption", reply))
+                    self.assertTrue(row["truncated"])
+                    rows.append(row)
+                self.assertEqual(list(insight_analysis.contrasts(rows)), [])
+
+        detail = hermes_detail()
+        attrs = detail["spans"][-1]["attributes"]
+        attrs["llm.input_messages.0.message.attachments"] = images
+        attrs["llm.input_messages.1.message.role"] = "user"
+        attrs["llm.input_messages.1.message.content"] = "Current"
+        row = sample(detail)
+        self.assertEqual(row["input"], "Current")
+        self.assertFalse(row["truncated"])
+
+        for old, current in ((images, []), ([], images)):
+            detail = agent_tree(
+                input_messages=[message("user", "Current")],
+                output_messages=[
+                    message("assistant", "Old", attachments=old),
+                    message("assistant", "Answer", attachments=current),
+                ],
+            )
+            row = sample(detail)
+            self.assertEqual(row["output"], "Answer")
+            self.assertEqual(row["truncated"], bool(current))
+
     def test_an_earlier_attachment_or_a_literal_name_does_not_hide_a_plain_request(
         self,
     ):
-        prompt = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": "https://demo.invalid/old"}
-                ],
-            },
-            {"role": "user", "content": "Explain aivision_media_error"},
-        ]
-        samples = [preview(i, prompt, text) for i, text in enumerate(("yes", "no"))]
-        self.assertEqual(list(insight_analysis.contrasts(samples)), [(0, 1)])
+        image = {"type": "image_url", "image_url": "https://demo.invalid/old"}
+        for field in ("attachments", "content", "parts"):
+            prompt = [
+                {"role": "user", field: [image]},
+                {"role": "user", "content": "Explain aivision_media_error"},
+            ]
+            for value in (prompt, {"messages": prompt}):
+                samples = [
+                    preview(i, value, text) for i, text in enumerate(("yes", "no"))
+                ]
+                self.assertEqual(list(insight_analysis.contrasts(samples)), [(0, 1)])
 
     def test_native_redaction_never_links_different_media_as_a_contrast(self):
         for prompt in (

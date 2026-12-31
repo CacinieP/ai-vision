@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
+from django.db import DatabaseError
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -79,6 +80,15 @@ class InsightTests(TestCase):
             "sample_size": 20,
             "interval_minutes": None,
         }
+        self.connection = {
+            "uuid": self.body["model_connection_uuid"],
+            "space_uuid": self.space.uuid,
+            "endpoint": "https://models.invalid/v1",
+            "model_name": "judge-a",
+        }
+        self.metadata = self.enterContext(patch("requests.get"))
+        self.metadata.return_value.status_code = 200
+        self.metadata.return_value.json.return_value = self.connection
         self.source = self.enterContext(
             patch.object(
                 insights, "sample_traces", return_value=([row(1), row(2, "")], 45)
@@ -134,6 +144,41 @@ class InsightTests(TestCase):
         self.assertEqual(self.client.delete(self.detail).status_code, 200)
         self.assertFalse(InsightTrace.objects.exists())
         self.assertEqual(self.client.get(self.detail).status_code, 404)
+
+    def test_serialization_failure_after_save_retries_only_publication(self):
+        self.create()
+        save = Insight.save
+        publications = []
+
+        def abort_once(job, *args, **kwargs):
+            save(job, *args, **kwargs)
+            if "through_ms" in kwargs.get("update_fields", ()):
+                publications.append(job.pk)
+                if len(publications) == 1:
+                    raise DatabaseError(6235, "Cannot serialize")
+
+        with patch.object(Insight, "save", abort_once):
+            self.assertTrue(insights.run_next())
+        self.assertEqual(len(publications), 2)
+        self.model.assert_called_once()
+        self.source.assert_called_once()
+        self.assertEqual(self.result()["state"], "complete")
+        self.assertEqual(InsightTrace.objects.count(), 1)
+
+    def test_only_serialization_failures_retry_and_only_once(self):
+        for code, attempts in ((6235, 2), (9999, 1)):
+            with self.subTest(code=code):
+                self.model.reset_mock()
+                self.create()
+                with patch.object(
+                    insights, "verify_decisions", side_effect=DatabaseError(code)
+                ) as verify:
+                    self.assertTrue(insights.run_next())
+                self.assertEqual(verify.call_count, attempts)
+                self.model.assert_called_once()
+                self.assertEqual(self.result()["state"], "failed")
+                self.assertIsNone(self.result()["through_ms"])
+                self.assertFalse(InsightTrace.objects.exists())
 
     def test_continuous_uses_timer_and_fixed_labels_without_recounting(self):
         self.create(interval_minutes=60)
@@ -446,6 +491,92 @@ class InsightTests(TestCase):
         self.assertEqual(self.assessed, [row(1)["trace_id"], row(2)["trace_id"]])
         self.assessed.clear()
         self.model.side_effect = classification
+
+    def test_published_judgments_follow_assessor_configuration_not_grouping(self):
+        judge = self.enterContext(
+            patch.object(
+                insights,
+                "assess_tasks",
+                return_value=[{"outcome": "problem", "reason": "Not delivered"}],
+            )
+        )
+        assessor = self.connection["uuid"]
+        self.create(direction="negative")
+        self.assertTrue(insights.run_next())
+        self.assertEqual(self.result()["state"], "complete")
+        self.assertEqual(judge.call_count, 1)
+        self.connection.update(name="Renamed", status="available", gmt_modified="later")
+        for change, expected in (
+            ({}, 1),
+            ({"model_name": "judge-b"}, 2),
+            ({"endpoint": "https://new.invalid/v1"}, 3),
+        ):
+            self.connection.update(change)
+            self.model.reset_mock()
+            self.create(
+                direction="positive",
+                model_connection_uuid="other-grouping-model",
+                node_model_connections={"assess": assessor},
+            )
+            self.assertTrue(insights.run_next())
+            self.assertEqual(self.result()["state"], "complete")
+            self.assertEqual(judge.call_count, expected)
+            self.assertEqual(judge.call_args.kwargs["model_connection_uuid"], assessor)
+        for call in self.metadata.call_args_list:
+            self.assertTrue(call.args[0].endswith(f"/model-connection/{assessor}"))
+            self.assertFalse(call.kwargs["allow_redirects"])
+
+    def test_retry_does_not_use_checkpoint_after_in_place_assessor_change(self):
+        self.fail_discovery()
+        self.connection.update(model_name="judge-b")
+        self.action("retry")
+        self.assertTrue(insights.run_next())
+        self.assertEqual(self.result()["state"], "complete")
+        self.assertEqual(self.assessed, [row(1)["trace_id"], row(2)["trace_id"]])
+
+    def test_changed_assessor_during_trial_does_not_publish_or_checkpoint(self):
+        self.create(direction="negative", record_execution=True)
+        self.metadata.return_value.json.side_effect = [
+            self.connection,
+            self.connection | {"model_name": "judge-b"},
+        ]
+        with patch.object(
+            insights,
+            "assess_tasks",
+            return_value=[{"outcome": "problem", "reason": "Not delivered"}],
+        ):
+            self.assertTrue(insights.run_next())
+        self.model.assert_not_called()
+        self.assertEqual(self.result()["error"], "model_unavailable")
+        self.assertFalse(self.result()["traces"])
+        self.assertIsNone(Insight.objects.get().pending_decisions)
+        self.assertNotIn(
+            self.connection["endpoint"], str(InsightRun.objects.get().spans)
+        )
+
+    def test_invalid_assessor_metadata_cannot_fall_back_to_pending_decisions(self):
+        self.fail_discovery()
+        for metadata in (
+            self.connection | {"space_uuid": "other-space"},
+            self.connection | {"uuid": "other-connection"},
+            self.connection | {"model_name": ""},
+            self.connection | {"endpoint": None},
+            None,
+        ):
+            with self.subTest(metadata=metadata):
+                self.metadata.return_value.json.return_value = metadata
+                self.action("retry")
+                self.assertTrue(insights.run_next())
+                self.assertEqual(self.result()["error"], "model_unavailable")
+                self.assertEqual(self.assessed, [])
+                self.assertFalse(self.result()["traces"])
+        self.metadata.return_value.status_code = 403
+        self.metadata.return_value.json.return_value = self.connection
+        self.action("retry")
+        self.assertTrue(insights.run_next())
+        self.assertEqual(self.result()["error"], "model_unavailable")
+        self.assertEqual(self.assessed, [])
+        self.assertFalse(self.result()["traces"])
 
     def test_retry_rechecks_only_new_and_changed_source_snapshots(self):
         self.fail_discovery()

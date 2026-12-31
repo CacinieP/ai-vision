@@ -2,10 +2,11 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
+from functools import wraps
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.utils import timezone
 
 from apps.core.models import Insight, InsightTrace
@@ -35,7 +36,13 @@ from .insight_cohort import (
 from .insight_cohort import (
     link_comparisons as _link_comparisons,
 )
-from .insight_decisions import decision_key, load_decisions, verify_decisions
+from .insight_decisions import (
+    assessor_revision,
+    decision_key,
+    load_decisions,
+    lock_decision_scope,
+    verify_decisions,
+)
 from .insight_execution import (
     ExecutionStopped,
     ExecutionTrace,
@@ -189,6 +196,7 @@ class AnalysisWindow:
     batches: list = field(default_factory=list)
     evidence: list = field(default_factory=list)
 
+    revision: str = ""
     keys: dict = field(default_factory=dict)
     decisions: dict = field(default_factory=dict)
     unpublished: dict = field(default_factory=dict)
@@ -237,7 +245,11 @@ class AnalysisWindow:
 
     def reuse(self):
         with observe(self.trace, "reuse", {}) as attrs:
-            self.keys = {s["trace_id"]: decision_key(self.job, s) for s in self.samples}
+            self.revision = assessor_revision(self.job)
+            self.keys = {
+                s["trace_id"]: decision_key(self.job, s, revision=self.revision)
+                for s in self.samples
+            }
             self.decisions = load_decisions(self.job, self.keys.values())
             # Re-read the source on every attempt. Only this job can resume
             # its exact snapshots, and another publication takes precedence.
@@ -273,6 +285,10 @@ class AnalysisWindow:
                 defer_invalid=not self.rechecking
                 and len(self.samples) > MODEL_BATCH_SIZE,
             )
+            # A connection can be edited in place while an assessment runs.
+            # Do not checkpoint or publish results under a stale configuration.
+            if assessor_revision(self.job) != self.revision:
+                raise InsightAnalysisError("model_unavailable")
             for sample, result in zip(batch, judgments, strict=True):
                 if result is None:
                     self.unresolved.append(sample)
@@ -420,49 +436,68 @@ def _execute(job, trace):
         window = AnalysisWindow(job, start, end, trace)
         if start < end:
             run_agent(window)
-        evidence = window.evidence
-        with transaction.atomic():
-            fence_native_trace_writes()
-            if (
-                not Insight.objects.select_for_update()
-                .filter(pk=job.pk, claim=job.claim)
-                .first()
-            ):
-                raise ExecutionStopped()
-            authorize(job.user, job.space.uuid, job.agent.uuid)
-            with observe(trace, "publish", {"insight.analyzed": len(evidence)}):
-                verify_decisions(job, evidence)
-                InsightTrace.objects.bulk_create(evidence)
-                job.claim = None
-                job.pending_end_ms = None
-                job.pending_decisions = None
-                job.state = State.COMPLETE
-                job.due_at = None
-                if job.interval_minutes:
-                    job.state = State.ACTIVE
-                    job.due_at = timezone.now() + timedelta(
-                        minutes=job.interval_minutes
-                    )
-                job.save(
-                    update_fields=[
-                        "state",
-                        "claim",
-                        "due_at",
-                        "through_ms",
-                        "pending_end_ms",
-                        "pending_decisions",
-                        "matched",
-                        "sampled",
-                        "analyzed",
-                        "categories",
-                        "summary",
-                        "summary_at",
-                        "investigation",
-                        "gmt_modified",
-                    ]
-                )
-            if trace:
-                trace.finish()
+        _publish(window, job.claim)
+
+
+def atomic_insight_snapshot(operation):
+    """Retry one aborted OceanBase transaction with a fresh snapshot."""
+
+    @wraps(operation)
+    def run(*args, **kwargs):
+        for attempt in range(2):
+            try:
+                with transaction.atomic():
+                    return operation(*args, **kwargs)
+            except DatabaseError as exc:
+                # A REPEATABLE READ waiter can get a serialization failure
+                # instead of the latest row when the lock holder commits.
+                if attempt or exc.args[:1] != (6235,):
+                    raise
+
+    return run
+
+
+@atomic_insight_snapshot
+def _publish(window, claim):
+    # Keep the original lease across retries, even if an aborted save cleared
+    # the in-memory job's claim. Never rerun the graph or a model call here.
+    job, evidence, trace = window.job, window.evidence, window.trace
+    fence_native_trace_writes()
+    lock_decision_scope(job, evidence)
+    if not Insight.objects.select_for_update().filter(pk=job.pk, claim=claim).first():
+        raise ExecutionStopped()
+    authorize(job.user, job.space.uuid, job.agent.uuid)
+    with observe(trace, "publish", {"insight.analyzed": len(evidence)}):
+        verify_decisions(job, evidence)
+        InsightTrace.objects.bulk_create(evidence)
+        job.claim = None
+        job.pending_end_ms = None
+        job.pending_decisions = None
+        job.state = State.COMPLETE
+        job.due_at = None
+        if job.interval_minutes:
+            job.state = State.ACTIVE
+            job.due_at = timezone.now() + timedelta(minutes=job.interval_minutes)
+        job.save(
+            update_fields=[
+                "state",
+                "claim",
+                "due_at",
+                "through_ms",
+                "pending_end_ms",
+                "pending_decisions",
+                "matched",
+                "sampled",
+                "analyzed",
+                "categories",
+                "summary",
+                "summary_at",
+                "investigation",
+                "gmt_modified",
+            ]
+        )
+    if trace:
+        trace.finish()
 
 
 def run_next():

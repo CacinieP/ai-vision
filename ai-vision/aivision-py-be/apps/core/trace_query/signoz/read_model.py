@@ -21,7 +21,7 @@ from ..types import TraceListQuery, TraceQueryServiceError
 PATH = "/api/v1/ai-vision/traces/read-model"
 CONTRACT = "native-trace-read-model-v1"
 SEMANTICS_VERSION = 1
-SUMMARY_SEMANTICS = "native-trace-summary-v37-visible-message"
+SUMMARY_SEMANTICS = "native-trace-summary-v38-message-evidence"
 MODEL_FIELD = "attributes.gen_ai.request.model"
 
 

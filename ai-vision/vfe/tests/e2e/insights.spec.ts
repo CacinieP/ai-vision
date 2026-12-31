@@ -275,7 +275,8 @@ async function openInsights(
     agentName: replay?.title,
   }
   const creates: Config[] = []
-  const saved: Pick<Config, "node_model_connections"> = {}
+  const saved: Partial<Pick<Config, "node_model_connections" | "sample_size">> =
+    {}
   const connections = [
     {
       uuid: "55555555-5555-4555-8555-555555555555",
@@ -527,6 +528,7 @@ async function openInsights(
     creates,
     connections,
     saved,
+    report,
     actions,
     details,
     history,
@@ -738,7 +740,10 @@ test("Insights models · choose one assessment model and opt into review separat
   await expect(extra).toHaveValue(reasoning)
   await expect(record).not.toBeChecked()
   await expect(review).not.toBeChecked()
+  await review.check()
   await expect(dialog.getByRole("checkbox", { name: /确认/ })).toHaveCount(0)
+  await expect(button("开始分析")).toBeEnabled()
+  await review.uncheck()
   await button("开始分析").click()
   await expect.poll(() => creates.length).toBe(2)
   expect(creates[1].node_model_connections).toEqual({ assess: reasoning })
@@ -746,35 +751,147 @@ test("Insights models · choose one assessment model and opt into review separat
   expect(unexpected).toEqual([])
 })
 
-test("Insights models · a copied assessment model reviews evidence only after consent", async ({
+for (const source of ["explicit", "default"] as const) {
+  test(`Insights models · confirm a change to the ${source} reviewer when copying`, async ({
+    page,
+  }, info) => {
+    const { saved, creates } = await openInsights(page)
+    saved.node_model_connections = {
+      assess: reasoning,
+      ...(source === "explicit" ? { review: model } : {}),
+    }
+    const dialog = page.getByRole("dialog")
+    const run = dialog.getByRole("button", { name: "开始分析" })
+    const review = dialog.getByRole("checkbox", { name: "智能体深入复核" })
+    const confirm = dialog.getByRole("checkbox", {
+      name: "确认按当前选择重设模型",
+    })
+    await page.getByRole("button", { name: "新建分析" }).click()
+    await review.check()
+    await run.click()
+    await expect(dialog).toHaveCount(0)
+    await page.getByRole("button", { name: "重新分析" }).click()
+    await expect(review).not.toBeChecked()
+    const judge = dialog.getByRole("combobox", { name: "判断模型" })
+    await expect(judge).toHaveValue(reasoning)
+    await expect(run).toBeEnabled()
+    await expect(confirm).toHaveCount(0)
+    await review.check()
+    await expect(run).toBeDisabled()
+    await expect(confirm).toHaveAccessibleDescription(/推理模型.*复核/)
+    await page.screenshot({
+      path: info.outputPath("review-change-" + source + ".png"),
+      animations: "disabled",
+    })
+    await confirm.check()
+    await expect(run).toBeEnabled()
+    await review.uncheck()
+    await expect(confirm).toHaveCount(0)
+    await review.check()
+    await expect(confirm).not.toBeChecked()
+    await confirm.check()
+    await judge.selectOption(light)
+    await expect(confirm).not.toBeChecked()
+    await expect(run).toBeDisabled()
+    await judge.selectOption(reasoning)
+    await confirm.check()
+    await run.click()
+    await expect.poll(() => creates.length).toBe(2)
+    expect(creates[1].node_model_connections).toEqual({
+      assess: reasoning,
+      review: reasoning,
+    })
+    expect(creates[1].investigate).toBe(true)
+  })
+}
+
+test("Insights · a copied non-preset sample size matches the estimate and request", async ({
   page,
-}) => {
+}, info) => {
   const { saved, creates } = await openInsights(page)
-  saved.node_model_connections = { assess: reasoning, review: model }
+  saved.sample_size = 499
   const dialog = page.getByRole("dialog")
   const run = dialog.getByRole("button", { name: "开始分析" })
-  const review = dialog.getByRole("checkbox", { name: "智能体深入复核" })
   await page.getByRole("button", { name: "新建分析" }).click()
-  await review.check()
   await run.click()
-  await expect(dialog).toHaveCount(0)
   await page.getByRole("button", { name: "重新分析" }).click()
-  await expect(review).not.toBeChecked()
-  const judge = dialog.getByRole("combobox", { name: "判断模型" })
-  await expect(judge).toHaveValue(reasoning)
-  await review.check()
-  await expect(judge).toHaveAccessibleDescription(
-    /推理能力更强.*开启深入复核后，该模型也会复核证据/
-  )
-  await run.click()
-  await expect.poll(() => creates.length).toBe(2)
-  expect(creates[1].node_model_connections).toEqual({
-    assess: reasoning,
-    review: reasoning,
+  const limit = dialog.getByRole("combobox", { name: "采样上限" })
+  await expect(limit).toHaveValue("499")
+  await expect(limit.locator("option:checked")).toHaveText("499")
+  await expect(dialog).toContainText("判定和归类各最多 13 次")
+  await expect(dialog).toContainText("最多发起 26 次模型请求")
+  await expect(dialog).toContainText("只取最新的 499 条")
+  await page.screenshot({
+    path: info.outputPath("copied-sample-499.png"),
+    animations: "disabled",
   })
+  await limit.selectOption("20")
+  await expect(dialog).toContainText("最多发起 2 次模型请求")
+  await limit.selectOption("499")
+  await run.click()
+  await expect.poll(() => creates[1]?.sample_size).toBe(499)
 })
 
-test("Insights models · unavailable connections require replacement or explicit reset", async ({
+for (const count of [21, 22]) {
+  test(`Insights · deleting report 21 of ${count} keeps the nearest valid page`, async ({
+    page,
+  }, info) => {
+    const { report } = await openInsights(page)
+    const button = (name: string) =>
+      page.getByRole("button", { name, exact: true })
+    await button("新建分析").click()
+    await button("开始分析").click()
+    await expect(button("返回列表")).toBeVisible()
+    const items = Array.from({ length: count }, (_, index) => ({
+      ...report(),
+      uuid: index === 20 ? uuid : "other-" + index,
+      question: "分析报告 " + (index + 1),
+    }))
+    await page.route("**/insights**", (route) => {
+      const request = route.request()
+      const url = new URL(request.url())
+      if (url.pathname === base + "/insights") {
+        const offset = (Number(url.searchParams.get("page")) - 1) * 20
+        const data = {
+          items: items.slice(offset, offset + 20),
+          total: items.length,
+        }
+        return route.fulfill({ json: { code: 0, message: "success", data } })
+      }
+      if (
+        url.pathname === base + "/insights/" + uuid &&
+        request.method() === "DELETE"
+      ) {
+        items.splice(20, 1)
+        return route.fulfill({
+          json: { code: 0, message: "success", data: null },
+        })
+      }
+      return route.fallback()
+    })
+    await button("返回列表").click()
+    await button("下一页").click()
+    await page.getByText("分析报告 21", { exact: true }).click()
+    await button("删除").click()
+    await page
+      .getByRole("alertdialog")
+      .getByRole("button", { name: "删除" })
+      .click()
+    await expect(
+      page.getByText(count === 21 ? "分析报告 1" : "分析报告 22", {
+        exact: true,
+      })
+    ).toBeVisible()
+    await expect(page.getByText("分析报告 21", { exact: true })).toHaveCount(0)
+    await expect(button("上一页")).toHaveCount(count === 21 ? 0 : 1)
+    await page.screenshot({
+      path: info.outputPath("after-delete-" + count + ".png"),
+      animations: "disabled",
+    })
+  })
+}
+
+test("Insights models · deleted and unavailable connections require replacement or explicit reset", async ({
   page,
 }, info) => {
   const { creates, connections } = await openInsights(page)
@@ -789,7 +906,10 @@ test("Insights models · unavailable connections require replacement or explicit
   await extra.selectOption(light)
   await run.click()
   await expect(dialog).toHaveCount(0)
-  connections.find((item) => item.uuid === model)!.status = "unavailable"
+  connections.splice(
+    connections.findIndex((item) => item.uuid === model),
+    1
+  )
   connections.find((item) => item.uuid === light)!.api_key_configured = false
   await button("重新分析").click()
   await expect(main).toHaveValue(model)
