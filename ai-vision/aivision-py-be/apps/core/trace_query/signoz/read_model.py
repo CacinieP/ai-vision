@@ -21,6 +21,7 @@ from ..types import TraceListQuery, TraceQueryServiceError
 PATH = "/api/v1/ai-vision/traces/read-model"
 CONTRACT = "native-trace-read-model-v1"
 SEMANTICS_VERSION = 1
+SUMMARY_SEMANTICS = "native-trace-summary-v37-visible-message"
 MODEL_FIELD = "attributes.gen_ai.request.model"
 
 
@@ -30,7 +31,7 @@ def projection_context(prices=None):
     # Rebuild prepared matches and summaries from either earlier context.
     # Both visible-message filtering and supplier tariff evidence affect the row.
     data = {
-        "semantics": "native-trace-summary-v37-visible-message",
+        "semantics": SUMMARY_SEMANTICS,
         "prices": prices,
     }
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()

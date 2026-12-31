@@ -213,9 +213,9 @@ test("a blocked start shows the specific reasons or the preflight message alone"
 
   await blockStart()
   await expect(reasons).toHaveText([t(`issues.${key}`)])
-  expect(imports.some(({ url }) => url.pathname.endsWith("/readiness"))).toBe(
-    false
-  )
+  expect(
+    imports.filter(({ url }) => url.pathname.endsWith("/readiness"))
+  ).toHaveLength(1)
   expect(native).toEqual([])
 })
 
@@ -253,7 +253,7 @@ test("draft creation explains target Agent lookup and ownership errors", async (
   expect(native).toEqual([])
 })
 
-test("a returning Admin lists and opens an existing import without checking readiness", async ({
+test("a returning Admin checks readiness only when opening an actionable import", async ({
   page,
 }) => {
   const { imports, native } = await fixture(page, { state: "ready" })
@@ -268,10 +268,51 @@ test("a returning Admin lists and opens an existing import without checking read
   ])
   await inspect.click()
   await expect(importButton(page, "actions.start")).toBeEnabled()
-  expect(imports.some(({ url }) => url.pathname.endsWith("/readiness"))).toBe(
-    false
-  )
+  expect(
+    imports.filter(({ url }) => url.pathname.endsWith("/readiness"))
+  ).toHaveLength(1)
   expect(native).toEqual([])
+})
+
+test("a direct job link waits for readiness and can retry a failed check", async ({
+  page,
+}) => {
+  const { controls, imports } = await fixture(page, {
+    state: "ready",
+    enabled: false,
+  })
+  const gate = Promise.withResolvers<void>()
+  await page.route(
+    `**${importApi}/readiness`,
+    async (route) => {
+      await gate.promise
+      await error(route, 503, "service_unavailable")
+    },
+    { times: 1 }
+  )
+  await page.goto(jobPath)
+  const start = importButton(page, "actions.start")
+  const check = importButton(page, "actions.check")
+  const retry = importButton(page, "readiness.refresh")
+  await expect(
+    page.getByText(t("readiness.loading"), { exact: true })
+  ).toBeVisible()
+  await expect(start).toHaveCount(0)
+  await expect(check).toHaveCount(0)
+  await expect(importButton(page, "actions.cancel")).toBeEnabled()
+  gate.resolve()
+  await expect(retry).toBeEnabled()
+  await expect(start).toHaveCount(0)
+  await retry.click()
+  await expect(
+    page.getByText(t("issues.telemetry_import_disabled"), { exact: true })
+  ).toBeVisible()
+  await expect(start).toHaveCount(0)
+  controls.enabled = true
+  await retry.click()
+  await expect(start).toBeEnabled()
+  await expect(check).toBeEnabled()
+  expect(imports.filter(({ method }) => method === "POST")).toHaveLength(0)
 })
 
 test("browser Back returns from job detail to Import history instead of exiting the page", async ({
@@ -1143,6 +1184,112 @@ test.describe("presets across a fall-back transition", () => {
       window_to: "2026-11-05T05:00:00.000Z",
     })
   })
+})
+
+test("cutover scans past imported pages and distinguishes incomplete, empty and failed searches", async ({
+  page,
+}) => {
+  const { native } = await fixture(page, { saved: false })
+  const liveId = "1c50e5c0c64f48609bf58d59ebbb4029"
+  const imported = [1, 2, 3].map((id) => ({
+    trace_id: String(id).repeat(32),
+    session_id: mappedSession,
+    start_time_unix_nano: stageEdge,
+  }))
+  const live = {
+    trace_id: liveId,
+    session_id: "live",
+    start_time_unix_nano: to,
+  }
+  const candidates = {
+    incomplete: [live],
+    empty: [],
+    partialDetail: [live],
+    failed: [],
+    changedTotal: [...imported, live],
+    repeatedImport: [...imported, imported[2]],
+    limit: Array.from({ length: 16 }, (_, i) => ({
+      ...imported[0],
+      trace_id: (i + 1).toString(16).padStart(32, "0"),
+    })),
+    fourth: [...imported, live],
+  }
+  const pages: number[] = []
+  let scenario: keyof typeof candidates = "incomplete"
+  await page.route(`**${nativeApi}/traces/list`, (route) => {
+    const { page, limit } = route.request().postDataJSON()
+    pages.push(page)
+    if (scenario === "failed") return error(route, 503, "service_unavailable")
+    const rows = candidates[scenario]
+    const totalItems =
+      scenario === "changedTotal" && page === 1 ? rows.length + 1 : rows.length
+    return ok(route, {
+      meta: {
+        page,
+        limit,
+        complete: scenario !== "incomplete",
+        totalItems,
+        totalPages: Math.ceil(totalItems / limit),
+      },
+      data: rows.slice((page - 1) * limit, page * limit),
+    })
+  })
+  await page.route(`**${nativeApi}/trace/${liveId}/detail?*`, (route) =>
+    ok(route, {
+      traceId: liveId,
+      meta: { complete: scenario !== "partialDetail" },
+      spans: [
+        {
+          span_id: "a000000000000001",
+          resource: { "aivision.agent.id": agentUuid },
+        },
+      ],
+    })
+  )
+  await page.goto(wizard)
+  await importButton(page, "flow.checkEnv").click()
+  await importButton(page, "connect.test").click()
+  await importButton(page, "flow.next").click()
+  await page
+    .getByRole("combobox", { name: t("target.agent"), exact: true })
+    .click()
+  await page.getByRole("option", { name: "Codex", exact: true }).click()
+
+  const end = page.getByLabel(t("target.to"), { exact: true })
+  const original = "2026-12-10T17:15"
+  await end.fill(original)
+  const search = async (mode: keyof typeof candidates, expected: string) => {
+    scenario = mode
+    pages.length = 0
+    await importButton(page, "flow.cut").click()
+    await expect(
+      page.getByText(t(`target.lookup.${expected}`), { exact: true })
+    ).toBeVisible()
+    if (expected !== "found") await expect(end).toHaveValue(original)
+  }
+  await search("incomplete", "incomplete")
+  expect(pages).toEqual([1])
+  await search("empty", "none")
+  await search("changedTotal", "incomplete")
+  expect(pages).toEqual([1, 2])
+  await search("failed", "error")
+  await search("partialDetail", "incomplete")
+  expect(native.at(-1)?.url.pathname).toBe(
+    `${nativeApi}/trace/${liveId}/detail`
+  )
+  await search("repeatedImport", "incomplete")
+  expect(pages).toEqual([1, 2])
+  await search("limit", "incomplete")
+  expect(pages).toEqual([1, 2, 3, 4, 5])
+  expect(
+    native.filter(({ url }) => url.pathname.endsWith("/detail"))
+  ).toHaveLength(1)
+  await search("fourth", "found")
+  expect(pages).toEqual([1, 2])
+  await expect(end).toHaveValue("2026-12-11T00:00")
+  const [first, second, detail] = native.slice(-3)
+  expect(second.body).toEqual({ ...(first.body as object), page: 2 })
+  expect(detail.url.pathname).toBe(`${nativeApi}/trace/${liveId}/detail`)
 })
 
 test("connects a saved or manual source, checks a closed window, and controls the job lifecycle", async ({
@@ -2412,6 +2559,21 @@ test("uncertain deliveries reconcile remaining work, completion, history, and re
   ).toBe(true)
 })
 
+async function pasteSessionId(input: Locator, value: string) {
+  await input.evaluate((element: HTMLTextAreaElement, text) => {
+    element.select()
+    const clipboardData = new DataTransfer()
+    clipboardData.setData("text/plain", text)
+    element.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData,
+        bubbles: true,
+        cancelable: true,
+      })
+    )
+  }, value)
+}
+
 test("Session Enter submits exact input and Shift+Enter and pasted CRLF preserve multiline IDs", async ({
   page,
 }) => {
@@ -2425,7 +2587,35 @@ test("Session Enter submits exact input and Shift+Enter and pasted CRLF preserve
       const mapped = url.searchParams.get("mapped_session_id")
       return mapped ? [mapped] : []
     })
+  const select = (start: number, end = start) =>
+    input.evaluate(
+      (element: HTMLTextAreaElement, range) => {
+        element.setSelectionRange(range.start, range.end)
+      },
+      { start, end }
+    )
+  const expected = [mappedSession]
+  const submit = async (raw: string) => {
+    await expect(input).toHaveValue(raw.replaceAll("\r\n", "\n"))
+    controls.sessionFilter = await deriveMappedSessionId(namespace, raw)
+    expected.push(controls.sessionFilter)
+    await input.press("Enter")
+    await expect.poll(lookups).toEqual(expected)
+    await expect(importRow(page, failingId)).toBeVisible()
+  }
+  const pasted = `${rawSession}\r\nsecond`
   await page.goto(jobPath)
+
+  // Deleting a paste restores the initial DOM value. The filter must clear too.
+  await pasteSessionId(input, pasted)
+  await expect(input).toHaveValue(`${rawSession}\nsecond`)
+  await input.selectText()
+  await input.press("Backspace")
+  await expect(importButton(page, "traces.filter")).toBeDisabled()
+  await input.press("Enter")
+  await expect(input).toHaveValue("")
+  expect(lookups()).toEqual([])
+
   await input.fill(rawSession)
   await input.press("Enter")
   await expect(importRow(page, instantId)).toHaveCount(0)
@@ -2439,32 +2629,29 @@ test("Session Enter submits exact input and Shift+Enter and pasted CRLF preserve
   expect(lookups()).toHaveLength(1)
   await input.pressSequentially("second")
   const multiline = `${rawSession}\nsecond`
-  controls.sessionFilter = await deriveMappedSessionId(namespace, multiline)
-  await input.press("Enter")
-  await expect.poll(lookups).toEqual([mappedSession, controls.sessionFilter])
-  await expect(importRow(page, failingId)).toBeVisible()
+  await submit(multiline)
+  await pasteSessionId(input, pasted)
+  await submit(pasted)
+  expect(expected.at(-1)).not.toBe(expected.at(-2))
 
-  const pasted = `${rawSession}\r\nsecond`
-  const crlf = await deriveMappedSessionId(namespace, pasted)
-  const lf = controls.sessionFilter
-  expect(crlf).not.toBe(lf)
-  controls.sessionFilter = crlf
-  await input.evaluate((element: HTMLTextAreaElement, value) => {
-    element.select()
-    const clipboardData = new DataTransfer()
-    clipboardData.setData("text/plain", value)
-    element.dispatchEvent(
-      new ClipboardEvent("paste", {
-        clipboardData,
-        bubbles: true,
-        cancelable: true,
-      })
-    )
-  }, pasted)
-  await expect(input).toHaveValue(multiline)
-  await input.press("Enter")
-  await expect.poll(lookups).toEqual([mappedSession, lf, crlf])
-  await expect(importRow(page, failingId)).toBeVisible()
+  // Type and delete next to a pasted CRLF and a newly inserted LF.
+  const offset = rawSession.length
+  await select(offset + 1)
+  await input.press("Shift+Enter")
+  await input.pressSequentially("X")
+  await input.press("Delete")
+  await submit(`${rawSession}\r\n\nXecond`)
+
+  // Replacing only the CRLF with LF leaves the displayed text unchanged.
+  await select(offset, offset + 1)
+  await input.press("Shift+Enter")
+  await submit(`${rawSession}\n\nXecond`)
+
+  // The same replacement must also remove any selected characters after it.
+  await pasteSessionId(input, pasted)
+  await select(offset, offset + 2)
+  await input.press("Shift+Enter")
+  await submit(`${rawSession}\necond`)
 })
 
 test("a running Session filter picks up later verified batches by poll, repeat submit and job refresh", async ({
@@ -2496,17 +2683,7 @@ test("a running Session filter picks up later verified batches by poll, repeat s
   const input = page.getByRole("textbox", {
     name: t("traces.originalSession", locale),
   })
-  await input.evaluate((element, value) => {
-    const clipboardData = new DataTransfer()
-    clipboardData.setData("text/plain", value)
-    element.dispatchEvent(
-      new ClipboardEvent("paste", {
-        clipboardData,
-        bubbles: true,
-        cancelable: true,
-      })
-    )
-  }, pasted)
+  await pasteSessionId(input, pasted)
   const filter = importButton(page, "traces.filter", locale)
   const lookups = () =>
     imports.filter(({ url }) => url.searchParams.has("mapped_session_id"))
