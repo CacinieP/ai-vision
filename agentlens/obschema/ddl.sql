@@ -100,7 +100,7 @@ CREATE TABLE `agentlens_task` (
   `msg` text COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '执行日志',
   `execution_snapshot` json DEFAULT NULL COMMENT '冻结有效执行定义，不含运行时凭证',
   `judge_request_ledger` json DEFAULT NULL COMMENT '有界请求认领与响应usage，不含请求正文',
-  `cancel_requested_at` timestamp NULL DEFAULT NULL COMMENT '运行中任务收到协作取消请求的时间',
+  `cancel_requested_at` datetime NULL DEFAULT NULL COMMENT '运行中任务收到协作取消请求的时间',
   `stats` json DEFAULT NULL COMMENT '一次触发统计: {source,diagnosers}，诊断器下按 metric 分组计数',
   `gmt_create` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `gmt_modified` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '修改时间',
