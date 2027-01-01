@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: 3cd7c9181a565e00a0af9d20a6205452621ec42f
+          ref: 2e622d448044c76646c2a57b58196beb88eb72cb
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD)" = 3cd7c9181a565e00a0af9d20a6205452621ec42f
+          test "$(git rev-parse HEAD)" = 2e622d448044c76646c2a57b58196beb88eb72cb
           git log -1 --format='PR source %H'
           python -u - <<'PY'
           import contextlib, json, os, re, runpy, secrets, shutil, subprocess, sys, tempfile, traceback
@@ -246,7 +246,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: 3cd7c9181a565e00a0af9d20a6205452621ec42f
+          ref: 2e622d448044c76646c2a57b58196beb88eb72cb
           persist-credentials: false
           fetch-depth: 1
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -328,7 +328,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: 3cd7c9181a565e00a0af9d20a6205452621ec42f
+          ref: 2e622d448044c76646c2a57b58196beb88eb72cb
           persist-credentials: false
           fetch-depth: 1
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
