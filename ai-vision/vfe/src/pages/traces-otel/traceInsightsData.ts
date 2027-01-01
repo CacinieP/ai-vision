@@ -17,6 +17,7 @@ export interface TraceDependencyCall {
   spanId: string
   service: string
   tool: string
+  dependencyId: string
   dependencyKey: string
   name: string
   status: "ok" | "error" | "unknown"
@@ -26,9 +27,9 @@ export interface TraceDependencySummary {
   traceId: string
   state: "loaded" | "error"
   calls: TraceDependencyCall[]
-  serviceCounts: Record<string, number>
-  dependencyCounts: Record<string, number>
-  spansByDependency: Record<string, TraceDependencyCall[]>
+  serviceCounts: Map<string, number>
+  dependencyCounts: Map<string, number>
+  spansByDependency: Map<string, TraceDependencyCall[]>
 }
 
 export interface DependencyCell {
@@ -40,6 +41,7 @@ export interface DependencyCell {
 }
 
 export interface DependencyRow {
+  dependencyId: string
   dependencyKey: string
   service: string
   tool: string
@@ -93,9 +95,11 @@ export function buildTraceDependencySummary(
   spans: OTelSpan[]
 ): TraceDependencySummary {
   const calls: TraceDependencyCall[] = []
-  const serviceCounts: Record<string, number> = {}
-  const dependencyCounts: Record<string, number> = {}
-  const spansByDependency: Record<string, TraceDependencyCall[]> = {}
+  // Telemetry identifiers are ordinary strings, even for names such as
+  // "constructor" or "__proto__". Maps keep them separate from inherited keys.
+  const serviceCounts = new Map<string, number>()
+  const dependencyCounts = new Map<string, number>()
+  const spansByDependency = new Map<string, TraceDependencyCall[]>()
   for (const span of spans) {
     const attrs = span.attributes
     if (!attrs) continue
@@ -103,19 +107,28 @@ export function buildTraceDependencySummary(
     if (!mcp) continue
     const service = (mcp.serverId || "unknown").trim()
     const tool = (mcp.toolName || span.name || "unknown").trim()
+    // The dotted label is only for display: (a.b, c) and (a, b.c) are
+    // different dependencies and must keep separate counts and source spans.
+    const dependencyId = JSON.stringify([service, tool])
     const dependencyKey = `${service}.${tool}`
     const call: TraceDependencyCall = {
       spanId: span.span_id,
       service,
       tool,
+      dependencyId,
       dependencyKey,
       name: span.name || dependencyKey,
       status: normalizeStatus(span),
     }
     calls.push(call)
-    serviceCounts[service] = (serviceCounts[service] ?? 0) + 1
-    dependencyCounts[dependencyKey] = (dependencyCounts[dependencyKey] ?? 0) + 1
-    ;(spansByDependency[dependencyKey] ??= []).push(call)
+    serviceCounts.set(service, (serviceCounts.get(service) ?? 0) + 1)
+    dependencyCounts.set(
+      dependencyId,
+      (dependencyCounts.get(dependencyId) ?? 0) + 1
+    )
+    const dependencySpans = spansByDependency.get(dependencyId)
+    if (dependencySpans) dependencySpans.push(call)
+    else spansByDependency.set(dependencyId, [call])
   }
   return {
     traceId,
@@ -176,37 +189,42 @@ export function compareTraceDependencies(
       ? loadedById.get(requestedBaselineId)!
       : null
 
-  const depMeta = new Map<string, { service: string; tool: string }>()
+  const depMeta = new Map<
+    string,
+    { service: string; tool: string; dependencyKey: string }
+  >()
   for (const trace of loaded) {
     for (const call of trace.calls) {
-      if (!depMeta.has(call.dependencyKey)) {
-        depMeta.set(call.dependencyKey, {
+      if (!depMeta.has(call.dependencyId)) {
+        depMeta.set(call.dependencyId, {
           service: call.service,
           tool: call.tool,
+          dependencyKey: call.dependencyKey,
         })
       }
     }
   }
 
-  const orderedDeps = Array.from(depMeta.entries()).sort(([a], [b]) =>
-    a.localeCompare(b)
+  const orderedDeps = Array.from(depMeta.entries()).sort(
+    ([aId, a], [bId, b]) =>
+      a.dependencyKey.localeCompare(b.dependencyKey) || aId.localeCompare(bId)
   )
   const rows: DependencyRow[] = orderedDeps.map(
-    ([dependencyKey, { service, tool }]) => {
+    ([dependencyId, { service, tool, dependencyKey }]) => {
       const totalCalls = loaded.reduce(
-        (sum, trace) => sum + (trace.dependencyCounts[dependencyKey] ?? 0),
+        (sum, trace) => sum + (trace.dependencyCounts.get(dependencyId) ?? 0),
         0
       )
       const baselineCount = baseline
-        ? (baseline.dependencyCounts[dependencyKey] ?? 0)
+        ? (baseline.dependencyCounts.get(dependencyId) ?? 0)
         : null
       const baselineServiceCount = baseline
-        ? (baseline.serviceCounts[service] ?? 0)
+        ? (baseline.serviceCounts.get(service) ?? 0)
         : 0
 
       const cells: DependencyCell[] = loaded.map((trace) => {
-        const count = trace.dependencyCounts[dependencyKey] ?? 0
-        const spans = trace.spansByDependency[dependencyKey] ?? []
+        const count = trace.dependencyCounts.get(dependencyId) ?? 0
+        const spans = trace.spansByDependency.get(dependencyId) ?? []
         if (!baseline) {
           return {
             traceId: trace.traceId,
@@ -238,7 +256,15 @@ export function compareTraceDependencies(
         }
         return { traceId: trace.traceId, count, delta, kind, spans }
       })
-      return { dependencyKey, service, tool, totalCalls, baselineCount, cells }
+      return {
+        dependencyId,
+        dependencyKey,
+        service,
+        tool,
+        totalCalls,
+        baselineCount,
+        cells,
+      }
     }
   )
 

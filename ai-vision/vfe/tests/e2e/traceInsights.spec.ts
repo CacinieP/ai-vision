@@ -164,3 +164,82 @@ test("partial load failure shows 2/3 coverage and pauses comparison when baselin
     animations: "disabled",
   })
 })
+
+test("keeps dotted MCP tuples and reserved service names separate with exact span links", async ({
+  page,
+}) => {
+  await prepare(page, "en-US")
+  await mcpPage(page, {
+    navigate: false,
+    spacePermissions: [
+      "telemetry.trace.read",
+      "telemetry.trace.read_sensitive",
+    ],
+  })
+  const explicit = (
+    traceId: string,
+    spanId: string,
+    server: string,
+    tool: string
+  ): OTelSpan => ({
+    ...mcpSpan(traceId, spanId, server, tool),
+    attributes: {
+      "mcp.server_id": server,
+      "mcp.tool_name": tool,
+      "agentic.tool.type": "mcp",
+    },
+  })
+  const details: Record<string, OTelSpan[]> = {
+    [idA]: [
+      rootSpan(idA, "Trace A"),
+      explicit(idA, "a000000000000001", "a.b", "c"),
+    ],
+    [idB]: [
+      rootSpan(idB, "Trace B"),
+      explicit(idB, "b000000000000001", "a", "b.c"),
+      explicit(idB, "b000000000000002", "constructor", "search"),
+    ],
+    [idC]: [
+      rootSpan(idC, "Trace C"),
+      explicit(idC, "c000000000000001", "a.b", "c"),
+    ],
+  }
+  await page.route("**/spaces/space-a/signoz/trace/*/detail?*", (route) => {
+    const id = route.request().url().split("/signoz/trace/")[1].split("/")[0]
+    return route.fulfill({
+      json: {
+        code: 0,
+        data: { traceId: id, durationNano: "500000000", spans: details[id] },
+      },
+    })
+  })
+  await page.goto(
+    `/trace/insights?spaceId=space-a&agent=Codex&agent_uuid=agent&source_system=signoz&traces=${idA},${idB},${idC}&baseline=${idC}`
+  )
+  const dotted = page.getByTestId("insights-row-a.b.c")
+  await expect(dotted).toHaveCount(2)
+  const existing = dotted.filter({ hasText: "a.b · c" })
+  const added = dotted.filter({ hasText: "a · b.c" })
+  await expect(existing).toHaveAttribute(
+    "data-dependency-id",
+    JSON.stringify(["a.b", "c"])
+  )
+  await expect(added).toHaveAttribute(
+    "data-dependency-id",
+    JSON.stringify(["a", "b.c"])
+  )
+  await expect(existing.getByTestId("insights-total-a.b.c")).toHaveText("2")
+  await expect(added.getByTestId("insights-total-a.b.c")).toHaveText("1")
+  const missingCell = existing.getByTestId(`insights-cell-a.b.c-${idB}`)
+  const addedCell = added.getByTestId(`insights-cell-a.b.c-${idB}`)
+  await expect(missingCell).toContainText("Missing")
+  await expect(missingCell.getByTestId("insights-span-link")).toHaveCount(0)
+  await expect(addedCell).toContainText("New service")
+  await expect(addedCell.getByTestId("insights-span-link")).toHaveAttribute(
+    "href",
+    /focus_span=b000000000000001/
+  )
+  await expect(
+    page.getByTestId(`insights-cell-constructor.search-${idB}`)
+  ).toContainText("New service")
+})

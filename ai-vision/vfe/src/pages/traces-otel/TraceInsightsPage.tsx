@@ -270,7 +270,8 @@ export function TraceInsightsPage() {
               <tbody className="divide-y">
                 {comparison.rows.map((row) => (
                   <tr
-                    key={row.dependencyKey}
+                    key={row.dependencyId}
+                    data-dependency-id={row.dependencyId}
                     data-testid={`insights-row-${row.dependencyKey}`}
                   >
                     <td className="px-3 py-3 align-top">
