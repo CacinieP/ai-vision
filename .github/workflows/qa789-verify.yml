@@ -1,4 +1,4 @@
-name: AgentLens checkpoint and append-only records (789)
+name: AgentLens OTLP HTTP and append-only records (789)
 on:
   push:
     branches: [qa/ob-789-records-0102-after]
@@ -77,7 +77,7 @@ jobs:
               if result["exit_code"] or result["skipped"] or result["passed"] != 4:
                   raise RuntimeError("Checkpoint replay tests failed or skipped")
               print("Crash after 67, checkpoint 60, resume 61. Physical/logical rows: 107/100, 21/20, 0/0. Control stats and records match.")
-              print("Rejected export of records 11-20 stopped progress at 10. Simulated orphan was reclaimed before failure finalization. Attempt 2 resumed at 11 with 100/100 confirmed.")
+              print("HTTP 400 rejecting records 11-20 stopped progress at 10. Simulated orphan was reclaimed before failure finalization. Attempt 2 resumed at 11 with 100/100 confirmed.")
               env["OTEL_SDK_DISABLED"] = "true"
               regressions = harness["_child"](al / ".venv/bin/python", "pytest",
                   ["tests/unit/infra/ob/test_task_checkpoint.py", "tests/unit/infra/antcollector/",

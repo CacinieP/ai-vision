@@ -1,10 +1,15 @@
-"""Temporary fork-only verification. Use an append-only table, never a UUID map."""
+"""Fork QA: send real OTLP/HTTP protobuf to a disposable SQL-backed receiver."""
 
 import json
 import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 
 import pytest
-from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceRequest,
+    ExportTraceServiceResponse,
+)
 from sqlalchemy import create_engine, event, text
 
 from agentlens.infra.antcollector.client import HttpAntcollectorClient
@@ -15,32 +20,56 @@ from agentlens.service.diagnosis_record_store import DiagnosisRecordStore
 from tests.unit.infra.ob import test_task_checkpoint as cp
 
 
-class AppendExporter(SpanExporter):
-    def __init__(self, engine, reject=False):
-        self.reject = reject
-        self.engine = engine
-        self.errors = []
+class Receiver(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
 
-    def export(self, spans):
-        if self.reject and any(s.attributes["target_id"] == "trace-011" for s in spans):
-            return SpanExportResult.FAILURE
+    def do_POST(self):
         try:
-            with self.engine.begin() as conn:
+            assert self.path == "/v1/traces"
+            assert self.headers.get_content_type() == "application/x-protobuf"
+            size = int(self.headers["Content-Length"])
+            assert 0 < size <= 4 * 1024 * 1024
+            message = ExportTraceServiceRequest.FromString(self.rfile.read(size))
+            rows = []
+            for resource in message.resource_spans:
+                for scope in resource.scope_spans:
+                    for span in scope.spans:
+                        attrs = {
+                            k.key: getattr(k.value, k.value.WhichOneof("value"))
+                            for k in span.attributes
+                        }
+                        assert span.name == "diagnosis_record"
+                        assert attrs["space_id"] == "space-1"
+                        assert json.loads(attrs["record.body"])["uuid"] == attrs["uuid"]
+                        if self.server.reject and attrs["target_id"] == "trace-011":
+                            self.server.rejections += 1
+                            self.send_error(400, "QA rejection")
+                            return
+                        rows.append(
+                            dict(
+                                name=span.name,
+                                ts=span.start_time_unix_nano,
+                                attrs=json.dumps(attrs),
+                            )
+                        )
+            assert rows
+            with self.server.engine.begin() as conn:
                 conn.execute(
-                    text("""INSERT INTO qa_records (org_id,space_id,span_name,`timestamp`,attributes)
+                    text("""INSERT INTO qa_records
+                             (org_id,space_id,span_name,`timestamp`,attributes)
                              VALUES ('local','space-1',:name,:ts,:attrs)"""),
-                    [
-                        dict(name=s.name, ts=s.start_time, attrs=json.dumps(dict(s.attributes)))
-                        for s in spans
-                    ],
+                    rows,
                 )
+            result = ExportTraceServiceResponse().SerializeToString()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-protobuf")
+            self.send_header("Content-Length", str(len(result)))
+            self.end_headers()
+            self.wfile.write(result)
         except Exception as exc:
-            self.errors.append(exc)
-            raise
-        return SpanExportResult.SUCCESS
-
-    def force_flush(self, timeout_millis=30_000):
-        return not self.errors
+            self.server.errors.append(type(exc).__name__)
+            self.send_error(400, "fixture failed")
 
 
 @pytest.fixture
@@ -84,8 +113,14 @@ def test_append_and_takeover(monkeypatch, backend, expected, duplicates, reject)
     bad = set(range(5, 101, 5)) if expected else set()
 
     def execute(task_id, worker, attempt, crash=False):
-        exporter = AppendExporter(engine, reject=crash and reject)
-        writer = HttpAntcollectorClient("http://127.0.0.1:9", span_exporter=exporter)
+        receiver = HTTPServer(("127.0.0.1", 0), Receiver)
+        receiver.engine = engine
+        receiver.reject = crash and reject
+        receiver.rejections = 0
+        receiver.errors = []
+        thread = Thread(target=receiver.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        writer = HttpAntcollectorClient(f"http://127.0.0.1:{receiver.server_port}/v1/traces")
         records = DiagnosisRecordStore(
             SignozObClient("", engine=engine),
             writer,
@@ -113,8 +148,15 @@ def test_append_and_takeover(monkeypatch, backend, expected, duplicates, reject)
             try:
                 assert writer.force_flush()
             finally:
-                writer.close()
-            assert not exporter.errors
+                try:
+                    writer.close()
+                finally:
+                    receiver.shutdown()
+                    receiver.server_close()
+                    thread.join(timeout=3)
+            assert not thread.is_alive()
+            assert not receiver.errors
+            assert receiver.rejections == int(crash and reject)
         assert evaluated == (trace_ids if attempt == 1 else trace_ids[offset:])
         assert task.status == cp.TaskStatus.SUCCEEDED
         assert f"saved_records={expected}" in task.msg
