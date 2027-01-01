@@ -1,0 +1,49 @@
+name: Pilot explicit HTTP loopback acceptance
+on:
+  push:
+    branches: [qa/ob-784-loopback]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'CacinieP/ai-vision' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    name: PR ${{ matrix.pr }} Pilot HTTP opt-in
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - {pr: 784, sha: '7ca7363deea21d896b280f22538e9fbc8bc9e8e6', tests: 'pilotCapturePreview.spec.ts pilotOnboarding.spec.ts productGuide.spec.ts'}
+    defaults:
+      run:
+        working-directory: ai-vision/vfe
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ai-vision/.nvmrc
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '12.6.0'
+          package_json_file: ai-vision/vfe/package.json
+          run_install: false
+      - name: Verify checkout and install locked dependencies
+        id: install
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          pnpm install --frozen-lockfile
+      - name: Build with explicit HTTP opt-in and check the generated Pilot configuration
+        env:
+          VITE_PILOT_HTTP_ORIGIN: http://127.0.0.1:41965
+        run: |
+          pnpm build:fixture
+          pnpm exec playwright install chromium
+          pnpm exec playwright test pilotOnboarding.spec.ts -g '^.*HTTP deployment copies Pilot configuration$' --reporter=list | tee "$RUNNER_TEMP/pilot.log"
+          grep -E '(^|[[:space:]])1 passed' "$RUNNER_TEMP/pilot.log"
+
