@@ -75,7 +75,7 @@ jobs:
           dist = Path("../dist").resolve()
           assert (dist / "index.html").is_file()
           sys.path.insert(0, str(Path("../aivision-py-be").resolve()))
-          os.environ.update(AIVISION_ENV="isolated-qa", ALLOWED_HOSTS="pilot.test",
+          os.environ.update(AIVISION_ENV="isolated-qa", ALLOWED_HOSTS="pilot.test", AIVISION_LOG_DIR=os.environ["HOME"],
                             SECRET_KEY=secrets.token_urlsafe(64), DB_ENGINE="django.db.backends.sqlite3",
                             DB_NAME=":memory:", AIVISION_PILOT_CATALOG_REFRESH_ENABLED="0",
                             FRONTEND_CDN_BASE="http://127.0.0.1:41966", AIVISION_PUBLIC_BASE_URL="",
