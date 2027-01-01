@@ -1,4 +1,4 @@
-name: Pilot explicit HTTP loopback acceptance
+name: Pilot HTTP opt-in with Django on loopback
 on:
   push:
     branches: [qa/ob-784-loopback]
@@ -6,44 +6,149 @@ permissions:
   contents: read
 jobs:
   check:
-    if: github.repository == 'CacinieP/ai-vision' && github.event.repository.private == false
+    if: github.repository == 'CacinieP/ai-vision' && github.event.repository.private == false && github.ref == 'refs/heads/qa/ob-784-loopback'
     runs-on: ubuntu-24.04
-    name: PR ${{ matrix.pr }} Pilot HTTP opt-in
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      max-parallel: 5
-      matrix:
-        include:
-          - {pr: 784, sha: '7ca7363deea21d896b280f22538e9fbc8bc9e8e6', tests: 'pilotCapturePreview.spec.ts pilotOnboarding.spec.ts productGuide.spec.ts'}
+    timeout-minutes: 25
+    name: PR 784 / HTTP warning, import and copy
+    env:
+      EXPECTED_HEAD: 7ca7363deea21d896b280f22538e9fbc8bc9e8e6
+      VITE_PILOT_HTTP_ORIGIN: http://pilot.test:41965
+      AIVISION_E2E_BASE_URL: http://pilot.test:41965
     defaults:
       run:
         working-directory: ai-vision/vfe
+        shell: bash
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ matrix.sha }}
+          ref: ${{ env.EXPECTED_HEAD }}
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+        with:
+          version: '0.10.12'
+          enable-cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version-file: ai-vision/.nvmrc
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
         with:
           version: '12.6.0'
           package_json_file: ai-vision/vfe/package.json
           run_install: false
-      - name: Verify checkout and install locked dependencies
-        id: install
+      - name: Build the reviewed frontend with the exact HTTP origin and install Django
         run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
           git rev-parse HEAD
-          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git hash-object tests/e2e/pilotOnboarding.spec.ts)" = d180edebdb1ee606a8eeebbb71590b75cf6ce730
+          (cd ../aivision-py-be && uv sync --frozen --python "$(command -v python)")
           pnpm install --frozen-lockfile
-      - name: Build with explicit HTTP opt-in and check the generated Pilot configuration
-        env:
-          VITE_PILOT_HTTP_ORIGIN: http://127.0.0.1:41965
-        run: |
+          node --experimental-strip-types --test tests/pilotSetup.test.ts
           pnpm build:fixture
-          pnpm exec playwright install chromium
-          pnpm exec playwright test pilotOnboarding.spec.ts -g '^.*HTTP deployment copies Pilot configuration$' --reporter=list | tee "$RUNNER_TEMP/pilot.log"
-          grep -E '(^|[[:space:]])1 passed' "$RUNNER_TEMP/pilot.log"
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/pilot-browsers" pnpm exec playwright install chromium
+          git diff --exit-code
+      - name: Run the unmodified HTTP case using loopback-only Django and static assets
+        run: |
+          mkdir -p "$RUNNER_TEMP/pilot-home"
+          cat > playwright.pilot-qa.config.ts <<'TS'
+          import { defineConfig } from "@playwright/test"
+          import config from "./playwright.config"
+          export default defineConfig(config, {
+            use: {
+              launchOptions: { args: ["--host-resolver-rules=MAP pilot.test 127.0.0.1"] },
+              trace: "off", screenshot: "off",
+            },
+          })
+          TS
+          cat > "$RUNNER_TEMP/pilot.py" <<'PY'
+          import contextlib, functools, json, os, re, secrets, subprocess, sys, threading
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+          from socketserver import ThreadingMixIn
+          from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
+          origin = os.environ["VITE_PILOT_HTTP_ORIGIN"]
+          assert origin == os.environ["AIVISION_E2E_BASE_URL"] == "http://pilot.test:41965"
+          dist = Path("../dist").resolve()
+          assert (dist / "index.html").is_file()
+          sys.path.insert(0, str(Path("../aivision-py-be").resolve()))
+          os.environ.update(AIVISION_ENV="isolated-qa", ALLOWED_HOSTS="pilot.test",
+                            SECRET_KEY=secrets.token_urlsafe(64), DB_ENGINE="django.db.backends.sqlite3",
+                            DB_NAME=":memory:", AIVISION_PILOT_CATALOG_REFRESH_ENABLED="0",
+                            FRONTEND_CDN_BASE="http://127.0.0.1:41966", AIVISION_PUBLIC_BASE_URL="",
+                            OTEL_ENABLED="0", DJANGO_LOG_LEVEL="ERROR")
+          from aivision_backend.wsgi import application
+          from django.test import Client
+          from django.urls import resolve
+
+          catalog = "/api/public/onboarding/catalog.json"
+          assert resolve(catalog).url_name == "onboarding_catalog"
+          response = Client().get(catalog, HTTP_HOST="pilot.test:41965")
+          assert response.status_code == 200
+          data = response.json()
+          assert data["code"] == 0 and data["data"]["cdn_base"] == origin and data["data"]["agents"]
+          print("Django public catalog resolved to the exact same HTTP origin, with bundled agents.", flush=True)
+          hits = []
+
+          class Assets(SimpleHTTPRequestHandler):
+              def log_message(self, *args):
+                  pass
+
+          class Handler(WSGIRequestHandler):
+              def log_message(self, *args):
+                  pass
+
+          class Server(ThreadingMixIn, WSGIServer):
+              daemon_threads = True
+
+          def site(environ, respond):
+              path = environ["PATH_INFO"]
+              if (environ["REQUEST_METHOD"] != "GET" or environ.get("HTTP_HOST") != "pilot.test:41965"
+                      or not (path in {"/", "/access", catalog} or path.startswith("/assets/"))):
+                  respond("404 Not Found", [])
+                  return [b""]
+              def record(status, headers, *args):
+                  if path == catalog:
+                      hits.append(status.split()[0])
+                  return respond(status, headers, *args)
+              return application(environ, record)
+
+          with contextlib.ExitStack() as stack:
+              for server in (ThreadingHTTPServer(("127.0.0.1", 41966), functools.partial(Assets, directory=str(dist))),
+                             make_server("127.0.0.1", 41965, site, server_class=Server, handler_class=Handler)):
+                  stack.enter_context(server)
+                  threading.Thread(target=server.serve_forever, daemon=True).start()
+                  stack.callback(server.shutdown)
+              env = {key: os.environ[key] for key in (
+                  "PATH", "HOME", "PLAYWRIGHT_BROWSERS_PATH", "LANG", "CI", "AIVISION_E2E_BASE_URL", "VITE_PILOT_HTTP_ORIGIN")}
+              result = subprocess.run(["node", "node_modules/@playwright/test/cli.js", "test",
+                                       "--config=playwright.pilot-qa.config.ts", "pilotOnboarding.spec.ts",
+                                       "--grep", "^.*HTTP deployment copies Pilot configuration$",
+                                       "--reporter=json", "--workers=1"],
+                                       env=env, capture_output=True, text=True, timeout=180)
+
+          # Never send Playwright's raw failure diffs, clipboard contents or test credentials to the job log.
+          print("Browser catalog responses", hits, flush=True)
+          if result.returncode:
+              lines = sorted(set(re.findall(r"pilotOnboarding\.spec\.ts:(\d+)", result.stdout + result.stderr)))
+              print("Original spec failure line(s)", lines)
+              sys.exit(result.returncode)
+          report = json.loads(result.stdout)
+          s = report["stats"]
+          assert s["expected"] == 1 and s["skipped"] == s["unexpected"] == s["flaky"] == 0
+          assert hits and set(hits) == {"200"}
+          print("HTTP deployment copies Pilot configuration passed once, zero skipped or retried.")
+          print("Cleartext warning remained visible. Both copied endpoints used this origin and all header and import checks passed.")
+          PY
+          sudo /usr/bin/unshare --net -- /bin/bash -euc '
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs -- "${@:3}"
+          ' -- "$(id -u)" "$(id -g)" /usr/bin/env -i \
+            PATH="$PATH" HOME="$RUNNER_TEMP/pilot-home" LANG=C.UTF-8 CI=true \
+            PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/pilot-browsers" \
+            VITE_PILOT_HTTP_ORIGIN="$VITE_PILOT_HTTP_ORIGIN" AIVISION_E2E_BASE_URL="$AIVISION_E2E_BASE_URL" \
+            ../aivision-py-be/.venv/bin/python -B "$RUNNER_TEMP/pilot.py"
+          git diff --exit-code
