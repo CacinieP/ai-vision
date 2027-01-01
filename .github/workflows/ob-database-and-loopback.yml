@@ -1,0 +1,94 @@
+name: AI Vision isolated database and loopback tests
+on:
+  push:
+    branches: [verification/ob-database-and-loopback]
+permissions:
+  contents: read
+jobs:
+  db:
+    name: PR ${{ matrix.source.pr }} on ${{ matrix.backend }}
+    if: github.repository == 'CacinieP/ai-vision' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        backend: [oceanbase, seekdb]
+        source:
+          - { pr: 788, sha: '521cfd3107bfa5d9faee47f659c0ca696c0f7b42' }
+          - { pr: 789, sha: '18cd93af627ffda59ebd1c2e890d39d86817d1a1' }
+          - { pr: 790, sha: '0b2d1325164e03827b3ca2fa2734c648bace4408' }
+          - { pr: 791, sha: '16e425e58ab0e1b7618d18740a3b793b3be03eee' }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.source.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Install locked dependencies
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          git rev-parse HEAD
+          (cd agentlens && uv sync --frozen --extra dev --python 3.12)
+          (cd ai-vision/aivision-py-be && uv sync --frozen --python 3.12)
+          python -m pip install mysql-connector-python==9.6.0
+      - name: Exercise real migrations, transactions, AgentLens and Django
+        run: |
+          image=oceanbase/seekdb@sha256:4db4961869d554313520d6081fca29265ba6da6db7313311bd8acbed771a956b
+          if [[ '${{ matrix.backend }}' == 'oceanbase' ]]; then
+            image=oceanbase/oceanbase-ce@sha256:eaa2c3b3513fa21e4a658f197c1deb93c9d6b6eb742cfa5ef0f085f82b9cec54
+          fi
+          python ai-vision/agent-plugins/tests/diagnostics_e2e/docker_database.py \
+            --platform linux/amd64 --backend '${{ matrix.backend }}' --image "$image" --repo . \
+            --python agentlens/.venv/bin/python --django-python ai-vision/aivision-py-be/.venv/bin/python \
+            --out "$RUNNER_TEMP/diagnostics-db"
+      - name: Print the harness's redacted summary
+        if: always()
+        run: cat "$RUNNER_TEMP/diagnostics-db/summary.json"
+  cli:
+    if: github.repository == 'CacinieP/ai-vision' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ba65d9f15c2c80accbe807c9f3783011d1c3f74f
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: aivision-cli/go.mod
+          cache: false
+      - name: Run PR 785 CLI tests with loopback available
+        working-directory: aivision-cli
+        run: |
+          git rev-parse HEAD
+          go test -count=1 ./...
+  guide:
+    if: github.repository == 'CacinieP/ai-vision' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: c4e11125b80b56ac0db1bc7d2d64ac10d57f42a9
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build PR 783 and exercise the guides with Chromium
+        working-directory: ai-vision/vfe
+        run: |
+          git rev-parse HEAD
+          npm install --global pnpm@10
+          pnpm install --frozen-lockfile
+          pnpm run test:onboarding
+          pnpm run build:fixture
+          pnpm exec playwright install chromium
+          pnpm exec playwright test productGuide.spec.ts timeoutExercise.spec.ts
