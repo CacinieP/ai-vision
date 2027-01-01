@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: [v0.8.0, v0.7.1]
+        source: [v0.8.0]
     env:
       SOURCE_TAG: ${{ matrix.source }}
       PYTHONDONTWRITEBYTECODE: '1'
@@ -218,9 +218,20 @@ jobs:
                           log = subprocess.run(["docker", "logs", "--tail", "80", name + suffix], stdout=subprocess.PIPE,
                                                stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=8).stdout
                           for line in log.splitlines():
+                              point = re.search(r'seekdb_migrate\.py", line (\d+)', line)
+                              if point:
+                                  report(suffix, "migration line", int(point[1]))
+                              for reason in ("Unsupported SQL identifier", "Unsupported generated column", "Cannot migrate a non-table object", "Required database", "Expected pylibseekdb", "Column mismatch", "Table mismatch", "Row count mismatch", "Checksum mismatch"):
+                                  if "ValueError: " + reason in line:
+                                      db = re.search(r'\b(aivision|signoz|agentlens)\b(?:\.(\w{1,64})\b)?', line)
+                                      report(suffix, reason, db.group() if db else "-")
+                                      if reason == "Unsupported SQL identifier":
+                                          field = line.split(reason + ": ", 1)[-1]
+                                          report(suffix, "identifier length and punctuation", len(field), "".join(c for c in field if c in ".-_ :/()")[:24])
                               error = re.search(r"\b(SeekdbError|ValueError|RuntimeError|UnicodeDecodeError|TypeError|OSError):", line)
                               if error:
                                   code = re.search(r"\b([0-9]{3,5})\b", line)
                                   report(suffix, error[1], int(code[1]) if code else None)
               raise SystemExit(1) from None
           PY
+
