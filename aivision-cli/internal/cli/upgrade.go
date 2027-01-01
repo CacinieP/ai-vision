@@ -192,12 +192,14 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, deps upgradeDeps) (*up
 	if err != nil {
 		return nil, fmt.Errorf("load deployment vars for %s/%s: %w", opts.Workdir, opts.Namespace, err)
 	}
-	if err := validateUpgradeDeploymentScope(meta, vars); err != nil {
+	// Resolve role aliases just as cast does, without rewriting the saved overrides.
+	effectiveVars := components.NormalizeVars(vars)
+	if err := validateUpgradeDeploymentScope(meta, effectiveVars); err != nil {
 		return nil, err
 	}
 	endpoint := opts.Endpoint
 	if endpoint == "" {
-		endpoint = defaultUpgradeEndpoint(vars)
+		endpoint = defaultUpgradeEndpoint(effectiveVars)
 	}
 	currentVersion, err := deps.readVersion(ctx, endpoint)
 	if err != nil {
@@ -575,7 +577,7 @@ func validateUpgradeDeploymentScope(meta *state.DeployMeta, vars map[string]stri
 	if backend != "oceanbase" {
 		return fmt.Errorf("aiv upgrade Phase 1 supports OceanBase CE deployments only (got backend %q)", backend)
 	}
-	if strings.EqualFold(strings.TrimSpace(vars["DATABASE_MANAGED"]), "false") {
+	if strings.EqualFold(strings.TrimSpace(vars["OB_MANAGED"]), "false") {
 		return errors.New("aiv upgrade Phase 1 does not support external unmanaged databases")
 	}
 	return nil
@@ -659,9 +661,10 @@ func defaultUpgradeEndpoint(vars map[string]string) string {
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	port := vars["FRONTEND_PORT"]
+	port := vars["FE_PORT"]
 	if port == "" {
-		port = "80"
+		// cast persists only overrides. Use the Docker blueprint's default.
+		port = "5174"
 	}
 	return "http://" + host + ":" + port
 }
@@ -891,22 +894,31 @@ func fetchDeploymentVersion(ctx context.Context, endpoint string) (string, error
 	if res.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("HTTP %d from %s", res.StatusCode, url)
 	}
+	return decodeDeploymentVersion(res.Body)
+}
+
+func decodeDeploymentVersion(body io.Reader) (string, error) {
+	// A release can reuse an older backend image. Only the installed manifest
+	// identifies the product version for downgrade and post-upgrade checks.
 	var payload struct {
+		Code *int `json:"code"`
 		Data struct {
-			Version string `json:"version"`
+			Expected struct {
+				ProductVersion string `json:"product_version"`
+			} `json:"expected"`
 		} `json:"data"`
-		Version string `json:"version"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(body).Decode(&payload); err != nil {
 		return "", err
 	}
-	if payload.Data.Version != "" {
-		return payload.Data.Version, nil
+	if payload.Code == nil || *payload.Code != 0 {
+		return "", errors.New("version API did not report success")
 	}
-	if payload.Version != "" {
-		return payload.Version, nil
+	version := payload.Data.Expected.ProductVersion
+	if strings.HasPrefix(version, "v") || !versionedReleaseTag.MatchString(version) {
+		return "", errors.New("version API omitted a valid data.expected.product_version; check the installed release manifest")
 	}
-	return "", errors.New("version response omitted version field")
+	return version, nil
 }
 
 func installPreparedCLIBinary(ctx context.Context, bundle *upgradeBundle, targetPath string) error {

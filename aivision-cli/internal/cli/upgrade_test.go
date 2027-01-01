@@ -109,7 +109,7 @@ func makeUpgradeFixture(t *testing.T, targetVersion string) (bundleDir, workdir,
 	if err := st.SaveVars(map[string]string{
 		"OB_BACKEND":         "oceanbase",
 		"OB_TENANT_PASSWORD": "private-secret-value",
-		"FRONTEND_PORT":      "8080",
+		"FE_PORT":            "8080",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -207,6 +207,71 @@ func (f *fakeDockerState) deps(bundle *upgradeBundle) upgradeDeps {
 	}
 }
 
+func TestUpgradeDeploymentVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"reused backend", `{"code":0,"data":{"expected":{"product_version":"0.8.1"},"backend":{"product_version":"0.7.1"}}}`, "0.8.1"},
+		{"daily", `{"code":0,"data":{"expected":{"product_version":"0.8.1-daily.20261230.2"}}}`, "0.8.1-daily.20261230.2"},
+		{"missing manifest", `{"code":0,"data":{"expected":null,"backend":{"product_version":"0.7.1"}}}`, ""},
+		{"unrelated version fields", `{"code":0,"version":"0.8.1","data":{"version":"0.8.1"}}`, ""},
+		{"unknown release", `{"code":0,"data":{"expected":{"product_version":"unknown"}}}`, ""},
+		{"API error", `{"code":1,"data":{"expected":{"product_version":"0.8.1"}}}`, ""},
+		{"missing code", `{"data":{"expected":{"product_version":"0.8.1"}}}`, ""},
+		{"invalid response", `{"code":0`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := decodeDeploymentVersion(strings.NewReader(tc.body))
+			if got != tc.want || (err != nil) != (tc.want == "") {
+				t.Fatalf("got version %q, err %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpgradeSavedSettings(t *testing.T) {
+	dir, workdir, ns, _, ids := makeUpgradeFixture(t, "0.8.1")
+	bundle, err := loadAndVerifyUpgradeBundle(context.Background(), dir, "", func(context.Context, string, string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := state.NewState(workdir, ns)
+	for _, tc := range []struct {
+		name           string
+		vars           map[string]string
+		endpoint, want string
+	}{
+		{"blueprint defaults", nil, "", "http://127.0.0.1:5174"},
+		{"saved port", map[string]string{"FE_PORT": "5184", "PUBLIC_HOST": "demo.invalid"}, "", "http://demo.invalid:5184"},
+		{"role alias wins", map[string]string{"FE_PORT": "5184", "FRONTEND_PORT": "9100"}, "", "http://127.0.0.1:9100"},
+		{"explicit endpoint", map[string]string{"FE_PORT": "5184"}, "https://demo.invalid", "https://demo.invalid"},
+		{"external database", map[string]string{"OB_MANAGED": "false"}, "", ""},
+		{"external database alias", map[string]string{"DATABASE_MANAGED": "false"}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := st.SaveVars(tc.vars); err != nil {
+				t.Fatal(err)
+			}
+			deps := newFakeDocker(ids, bundle).deps(bundle)
+			deps.readVersion = func(_ context.Context, endpoint string) (string, error) {
+				if tc.want == "" || endpoint != tc.want {
+					t.Fatalf("unexpected version request to %q, want %q", endpoint, tc.want)
+				}
+				return "0.7.1", nil
+			}
+			opts := upgradeOptions{FromDir: dir, Workdir: workdir, Namespace: ns, Endpoint: tc.endpoint, DryRun: true}
+			_, err := runUpgrade(context.Background(), opts, deps)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "external unmanaged") {
+					t.Fatalf("expected external deployment rejection, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestUpgradeDryRunAndValidationRejectBeforeDowntime(t *testing.T) {
 	bundleDir, workdir, ns, cliTarget, targetIDs := makeUpgradeFixture(t, "0.8.1")
 	bundle, err := loadAndVerifyUpgradeBundle(context.Background(), bundleDir, "", func(context.Context, string, string) error { return nil })
@@ -297,7 +362,7 @@ func TestUpgradeCLIFailureRetryPreservesAllFiveServiceStartTimes(t *testing.T) {
 		t.Fatalf("expected stage cli_replace, got %+v err=%v", rec, err)
 	}
 	savedVars, err := st.LoadVars()
-	if err != nil || savedVars["OB_TENANT_PASSWORD"] != "private-secret-value" || savedVars["FRONTEND_PORT"] != "8080" {
+	if err != nil || savedVars["OB_TENANT_PASSWORD"] != "private-secret-value" || savedVars["FE_PORT"] != "8080" {
 		t.Fatalf("private vars were not preserved: %+v err=%v", savedVars, err)
 	}
 
