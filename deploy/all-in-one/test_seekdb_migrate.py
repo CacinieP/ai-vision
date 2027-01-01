@@ -115,6 +115,19 @@ class SeekdbMigrateUnitTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Generated column mismatch"):
                 restore("wrong-schema", [(row[0],) for row in columns], rows)
 
+    def test_wrong_engine_rejected_before_opening_the_source_working_copy(self):
+        driver = Mock()
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"pylibseekdb": driver}), \
+                patch.object(sm.importlib.metadata, "version", return_value="1.4.1.post3"):
+            root = Path(tmp)
+            work = root / "working-copy"
+            work.mkdir()
+            for options in ([], ["--expected-version", "1.4.0.post2"]):
+                with self.subTest(options=options):
+                    with self.assertRaisesRegex(ValueError, "Expected pylibseekdb"):
+                        sm.main(["export", "--data-dir", str(work), "--export-dir", str(root / "dump"), *options])
+                    driver.open.assert_not_called()
+
     def test_opened_instance_owns_connection_and_closes_on_failure(self):
         driver = Mock()
         instance = driver.open.return_value
@@ -135,9 +148,11 @@ class SeekdbMigrateUnitTests(unittest.TestCase):
                 conn.close.side_effect = lambda: released.append("connection")
                 cursor.close.side_effect = lambda: released.append("cursor")
                 conn.cursor.return_value = cursor
-                with self.assertRaisesRegex(ValueError, "Expected pylibseekdb|query failure"):
-                    with sm._session(lambda _: (instance, conn, version), Path("test"), "1.4.0.post2"):
-                        raise ValueError("query failure")
+                with patch.object(sm.importlib.metadata, "version") as installed:
+                    with self.assertRaisesRegex(ValueError, "Expected pylibseekdb|query failure"):
+                        with sm._session(lambda _: (instance, conn, version), Path("test"), "1.4.0.post2"):
+                            raise ValueError("query failure")
+                    installed.assert_not_called()
                 expected = ["connection", "instance"]
                 if version == "1.4.0.post2":
                     expected.insert(0, "cursor")

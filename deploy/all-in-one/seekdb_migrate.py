@@ -146,10 +146,17 @@ def _extract_auto_increment(create_sql: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _default_open_seekdb(data_dir: Path) -> tuple[Any, Any, str]:
+def _check_version(version: str, expected: str | None) -> None:
+    if expected and version != expected and not version.startswith(expected + "."):
+        raise ValueError(f"Expected pylibseekdb {expected}, got {version}")
+
+
+def _default_open_seekdb(data_dir: Path, expected: str | None = None) -> tuple[Any, Any, str]:
+    # A mismatched engine can alter the storage format just by opening a working copy.
+    pkg_version = importlib.metadata.version("pylibseekdb")
+    _check_version(pkg_version, expected)
     import pylibseekdb  # type: ignore[import-not-found]
 
-    pkg_version = importlib.metadata.version("pylibseekdb")
     instance = pylibseekdb.open(db_dir=str(data_dir))
     try:
         return instance, instance.connect(), pkg_version
@@ -162,12 +169,15 @@ def _default_open_seekdb(data_dir: Path) -> tuple[Any, Any, str]:
 def _session(opener, directory: Path, expected: str | None = None):
     # Keep the instance alive until its connection and cursor have closed.
     with ExitStack() as stack:
-        instance, conn, version = opener(directory)
+        if opener is _default_open_seekdb:
+            instance, conn, version = _default_open_seekdb(directory, expected)
+        else:
+            instance, conn, version = opener(directory)
         if instance is not None:
             stack.callback(instance.close)
         stack.callback(conn.close)
-        if expected and version != expected and not version.startswith(expected + "."):
-            raise ValueError(f"Expected pylibseekdb {expected}, got {version}")
+        # An injected opener supplies its own version, independent of the host install.
+        _check_version(version, expected)
         cursor = conn.cursor()
         stack.callback(cursor.close)
         cursor.execute("SET SESSION time_zone = '+00:00'")
@@ -222,6 +232,8 @@ def export_databases(
 ) -> dict[str, Any]:
     started = time.monotonic()
     export_dir.mkdir(parents=True, exist_ok=True)
+    if opener is _default_open_seekdb and not expected_version_prefix:
+        expected_version_prefix = "1.4.0.post2"
     with _session(opener, data_dir, expected_version_prefix) as (conn, cursor, pkg_version):
         srv_version = _server_version(cursor)
         existing_dbs = _list_databases(cursor)
@@ -337,6 +349,8 @@ def import_databases(
     if manifest.get("format_version") != MIGRATION_FORMAT_VERSION:
         raise ValueError(f"Unsupported export format version: {manifest.get('format_version')}")
 
+    if opener is _default_open_seekdb and not expected_version_prefix:
+        expected_version_prefix = "1.4.1.post3"
     with _session(opener, target_dir, expected_version_prefix) as (conn, cursor, pkg_version):
         loaded_tables = 0
         srv_version = _server_version(cursor)
