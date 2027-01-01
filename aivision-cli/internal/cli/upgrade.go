@@ -234,15 +234,7 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, deps upgradeDeps) (*up
 		beforeServices[compID] = snap
 	}
 
-	targetImageIDs := make(map[string]string, len(bundle.ComponentPins))
-	for compID, pin := range bundle.ComponentPins {
-		imgID, err := deps.imageExists(ctx, pin)
-		if err != nil || imgID == "" {
-			return nil, fmt.Errorf("target image missing locally for %s (%s): %w", compID, pin, err)
-		}
-		targetImageIDs[compID] = imgID
-	}
-
+	// Report a conflicting recovery target before looking for images for the new release.
 	existingState, err := loadUpgradeState(st)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("load upgrade recovery state: %w", err)
@@ -257,6 +249,15 @@ func runUpgrade(ctx context.Context, opts upgradeOptions, deps upgradeDeps) (*up
 		if cmp, ok := compareReleaseVersions(bundle.Version, currentVersion); ok && cmp < 0 {
 			return nil, fmt.Errorf("refusing downgrade from %s to %s; restore from pre-upgrade backup instead", currentVersion, bundle.Version)
 		}
+	}
+
+	targetImageIDs := make(map[string]string, len(bundle.ComponentPins))
+	for compID, pin := range bundle.ComponentPins {
+		imgID, err := deps.imageExists(ctx, pin)
+		if err != nil || imgID == "" {
+			return nil, fmt.Errorf("target image missing locally for %s (%s): %w", compID, pin, err)
+		}
+		targetImageIDs[compID] = imgID
 	}
 
 	report := &upgradeReport{

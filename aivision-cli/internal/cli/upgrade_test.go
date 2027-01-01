@@ -312,7 +312,12 @@ func TestUpgradeCLIFailureRetryPreservesAllFiveServiceStartTimes(t *testing.T) {
 
 	// Conflicting target version must be refused before mutation.
 	otherDir, _, _, _, _ := makeUpgradeFixture(t, "0.8.2")
-	if _, err := runUpgrade(context.Background(), upgradeOptions{FromDir: otherDir, Workdir: workdir, Namespace: ns, CLITarget: cliTarget}, fake.deps(bundle)); err == nil || !strings.Contains(err.Error(), "incomplete upgrade") {
+	conflictDeps := fake.deps(bundle)
+	conflictDeps.imageExists = func(context.Context, string) (string, error) {
+		t.Fatal("conflicting target should be rejected before inspecting its images")
+		return "", nil
+	}
+	if _, err := runUpgrade(context.Background(), upgradeOptions{FromDir: otherDir, Workdir: workdir, Namespace: ns, CLITarget: cliTarget}, conflictDeps); err == nil || !strings.Contains(err.Error(), "incomplete upgrade") {
 		t.Fatalf("expected conflicting target refusal, got %v", err)
 	}
 
