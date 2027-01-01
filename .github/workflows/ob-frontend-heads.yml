@@ -1,0 +1,62 @@
+name: AI Vision frontend PR acceptance
+on:
+  push:
+    branches: [verification/ob-frontend-heads]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'CacinieP/ai-vision' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    name: PR ${{ matrix.pr }} regression and Chromium
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - {pr: 778, sha: '716064426763831658fdc66d804dcfbcae8041f0', tests: 'mcpImportToolbar.spec.ts mcpImportUx.spec.ts mcpRegistryImport.spec.ts'}
+          - {pr: 780, sha: 'a150992f1f9cf10d26beee3d8a59c6df032fe3db', tests: 'skillFailedRead.spec.ts skillTrace.spec.ts skillCatalogueLightweight.spec.ts skillLocalImport.spec.ts'}
+          - {pr: 782, sha: '41f9cee6320818c6e446b48bd0ac3c00d4cb5968', tests: 'traceAssistantInsights.spec.ts traceAssistant.spec.ts traceAssistantComplex.spec.ts'}
+          - {pr: 784, sha: '7ca7363deea21d896b280f22538e9fbc8bc9e8e6', tests: 'pilotCapturePreview.spec.ts pilotOnboarding.spec.ts productGuide.spec.ts'}
+          - {pr: 787, sha: '5e3c81324bd41196942b0063ff016298c40d3f5a', tests: 'traceInsights.spec.ts traceCompareEvidence.spec.ts traceCompareLinkage.spec.ts traceCompareTools.spec.ts'}
+    defaults:
+      run:
+        working-directory: ai-vision/vfe
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ai-vision/.nvmrc
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '12.6.0'
+          package_json_file: ai-vision/vfe/package.json
+          run_install: false
+      - name: Verify checkout and install locked dependencies
+        id: install
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          pnpm install --frozen-lockfile
+      - name: Lint the complete frontend
+        run: pnpm lint:ci
+      - name: Frontend regression suites
+        if: always() && steps.install.outcome == 'success'
+        run: |
+          pnpm test
+          node --test tests/viteProxy.test.mjs
+      - name: Fixture build and Chromium integration tests
+        if: always() && steps.install.outcome == 'success'
+        env:
+          TEST_LIST: ${{ matrix.tests }}
+        run: |
+          pnpm typecheck
+          pnpm build:fixture
+          pnpm exec playwright install chromium
+          read -r -a files <<< "$TEST_LIST"
+          for file in "${files[@]}"; do test -f "tests/e2e/$file"; done
+          pnpm exec playwright test "${files[@]}"
