@@ -13,6 +13,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Loader2, X, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
+import { parseTraceErrorRetryAfter } from "@/agents/traces/traceRetryAfter"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -57,6 +58,22 @@ interface TaskDetailDialogProps {
   onClose: () => void
 }
 
+// Only retain a running task after transient failures. A denied or missing
+// task must disappear immediately even if React Query still has cached data.
+function taskPollInterval(status: string | undefined, error: Error | null) {
+  if (status !== "running") return false
+  if (!error) return 2_000
+  const code = "statusCode" in error ? error.statusCode : undefined
+  if (typeof code === "number") {
+    if (![408, 429, 500, 502, 503, 504].includes(code)) return false
+  } else if (!(error instanceof TypeError)) {
+    return false
+  }
+  const delay = parseTraceErrorRetryAfter(error)?.delayMs ?? 0
+  // A larger interval would overflow the browser timer and retry immediately.
+  return delay > 2_147_483_647 ? false : Math.max(2_000, delay)
+}
+
 export function TaskDetailDialog({
   spaceId,
   job,
@@ -86,10 +103,8 @@ export function TaskDetailDialog({
     gcTime: 0,
     staleTime: 0,
     retry: false,
-    refetchInterval: (q) => {
-      if (q.state.error) return false
-      return q.state.data?.status === "running" ? 2_000 : false
-    },
+    refetchInterval: ({ state }) =>
+      taskPollInterval(state.data?.status, state.error),
   })
 
   const cancelMutation = useMutation({
@@ -115,7 +130,11 @@ export function TaskDetailDialog({
     onError: (e: Error) => toast.error(e.message),
   })
 
-  const task = taskQuery.isError ? undefined : taskQuery.data
+  const task =
+    taskQuery.isError &&
+    taskPollInterval(taskQuery.data?.status, taskQuery.error) === false
+      ? undefined
+      : taskQuery.data
   const acceptedProgress = acceptProgressSnapshot(
     liveProgress.taskUuid === taskUuid ? liveProgress.snapshot : null,
     task?.progress
@@ -128,11 +147,11 @@ export function TaskDetailDialog({
   ) {
     setLiveProgress({ taskUuid, snapshot: acceptedProgress })
   }
-  const pollNowMs = taskQuery.dataUpdatedAt
+  const pollNowMs = Math.max(taskQuery.dataUpdatedAt, taskQuery.errorUpdatedAt)
   const staleProgress =
     task?.status === "running" &&
     pollNowMs > 0 &&
-    isProgressStale(acceptedProgress, pollNowMs)
+    (taskQuery.isError || isProgressStale(acceptedProgress, pollNowMs))
   const updatedAge =
     pollNowMs > 0 ? progressAgeMs(acceptedProgress, pollNowMs) : null
   const scope =
@@ -192,7 +211,7 @@ export function TaskDetailDialog({
               <Loader2 className="size-4 animate-spin" />
               {t("common.loading")}
             </div>
-          ) : taskQuery.error || !task ? (
+          ) : !task ? (
             <div className="rounded border border-dashed p-4 text-center text-xs text-muted-foreground">
               {t("diagnose.job.task.loadFailed")}
             </div>
