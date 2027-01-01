@@ -1,0 +1,91 @@
+name: PR 786 native seekdb migration
+
+on:
+  push:
+    branches: [verification/ob-786-native]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'CacinieP/ai-vision' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: 4742ebee074c7b0905c7e09df7df2d447aeb4b19
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Verify host and record the source commit
+        run: |
+          set -euo pipefail
+          test "$(uname -s)/$(uname -m)" = Linux/x86_64
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          zstd --version
+          python --version
+          git log -1 --format='Tested feature/issue-678 at %H'
+      - name: Install both pinned Linux wheels into separate environments
+        run: |
+          set -euo pipefail
+          for version in 1.4.0.post2 1.4.1.post3; do
+            case "$version" in
+              1.4.0.post2) digest=3f46d826badf0635cc729d6fc8826799ed2e1db07214430853c53d1422a90a21 ;;
+              1.4.1.post3) digest=8725a0ebb139a89c184340c84f79f210c9a7c4b32e4daa676129a42ee8b09335 ;;
+            esac
+            venv="$RUNNER_TEMP/seekdb-$version"
+            python -m venv "$venv"
+            printf '%s\n' "pylibseekdb==$version --hash=sha256:$digest" \
+              'PyMySQL==1.1.2 --hash=sha256:e6b1d89711dd51f8f74b1631fe08f039e7d76cf67a42a323d3178f0f25762ed9' \
+              > "$venv/requirements.txt"
+            "$venv/bin/python" -m pip install --require-hashes --only-binary=:all: -r "$venv/requirements.txt"
+            "$venv/bin/python" -m pip check
+            "$venv/bin/python" -c 'import importlib.metadata, pylibseekdb, sys; assert importlib.metadata.version("pylibseekdb") == sys.argv[1]' "$version"
+          done
+      - name: Run all Personal Edition Python tests including the real engine rehearsal
+        working-directory: deploy/all-in-one
+        env:
+          SEEKDB_OLD_PYTHON: ${{ runner.temp }}/seekdb-1.4.0.post2/bin/python
+          SEEKDB_NEW_PYTHON: ${{ runner.temp }}/seekdb-1.4.1.post3/bin/python
+          SEEKDB_RECEIPT_PATH: ${{ runner.temp }}/native-receipt.json
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f -- "$SEEKDB_RECEIPT_PATH"' EXIT
+          python - <<'PY'
+          import json, os, pathlib, unittest
+          suite = unittest.defaultTestLoader.discover('.', pattern='test_*.py')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped:
+              raise SystemExit("A Personal Edition test failed or was skipped.")
+          receipt = json.loads(pathlib.Path(os.environ['SEEKDB_RECEIPT_PATH']).read_text())
+          src, dst = receipt['export'], receipt['import']
+          assert src['package_version'] == dst['source_package_version'] == '1.4.0.post2'
+          assert dst['target_package_version'] == '1.4.1.post3'
+          expected = {'aivision': {'accounts': 1, 'projects': 1}, 'signoz': {'traces': 2},
+                      'agentlens': {'diagnosis_rules': 1}}
+          assert set(src['databases']) == set(dst['databases']) == set(expected)
+          for db, counts in expected.items():
+              original, restored = src['databases'][db]['tables'], dst['databases'][db]
+              assert set(original) == set(restored) == set(counts)
+              for table, count in counts.items():
+                  assert original[table]['row_count'] == restored[table]['row_count'] == count
+                  assert original[table]['row_sha256'] == restored[table]['row_sha256']
+          traces = receipt['post_reopen']['traces']
+          assert traces == [['trace-err-002', 'retrieve_policy', 'ERROR'],
+                            ['trace-ok-001', 'chat.complete', 'OK'],
+                            ['trace-post-003', 'verify.cutover', 'OK']]
+          print(json.dumps({'scope': 'Linux amd64 native engines with synthetic tables',
+                            'docker_recreation_tested': False, 'tests': result.testsRun,
+                            'source': src['server_version'], 'target': dst['target_server_version'],
+                            'verified_rows': expected, 'matching_row_digests': True, 'traces': traces,
+                            'export_seconds': src['elapsed_seconds'], 'import_seconds': dst['elapsed_seconds']}))
+          PY
