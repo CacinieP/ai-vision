@@ -73,6 +73,16 @@ from agentlens.infra.ob.tables.diagnoser_table import DiagnoserTable
 from agentlens.infra.ob.tables.job_table import JobTable
 from agentlens.infra.ob.tables.model_connection_table import ModelConnectionTable
 from agentlens.infra.ob.tables.task_table import TaskTable
+from agentlens.infra.ob.task_checkpoint import (
+    DEFAULT_CHECKPOINT_INTERVAL,
+    CheckpointExpiredError,
+    TaskCheckpointStore,
+    build_checkpoint_payload,
+    compute_inputs_digest,
+    compute_snapshot_digest,
+    is_deterministic_rule_task,
+    validate_checkpoint,
+)
 from agentlens.infra.sandbox import encode_request
 from agentlens.infra.signoz.client import SignozQueryError
 from agentlens.logging import get_logger
@@ -396,6 +406,31 @@ class _RunAcc:
     def is_circuit_open(self, diagnoser_uuid: str, threshold: int) -> bool:
         return self._consecutive_failures.get(diagnoser_uuid, 0) >= threshold
 
+    def to_checkpoint_state(self) -> dict:
+        return {
+            "stats": copy.deepcopy(self.stats),
+            "owner_stats": copy.deepcopy(self.owner_stats),
+            "check_examples": {
+                scope: group.model_dump(mode="json") for scope, group in self.check_examples.items()
+            },
+            "observed_window_ids": (
+                sorted(self.observed_window_ids) if self.observed_window_ids is not None else None
+            ),
+            "consecutive_failures": dict(self._consecutive_failures),
+        }
+
+    def restore_checkpoint_state(self, state: dict) -> None:
+        self.stats = copy.deepcopy(state["stats"])
+        self.owner_stats = copy.deepcopy(state.get("owner_stats") or {})
+        self.check_examples = defaultdict(CheckExamples)
+        for scope, raw_group in (state.get("check_examples") or {}).items():
+            self.check_examples[scope] = CheckExamples.model_validate(raw_group)
+        observed = state.get("observed_window_ids")
+        self.observed_window_ids = set(observed) if observed is not None else None
+        self._consecutive_failures = {
+            str(k): int(v) for k, v in (state.get("consecutive_failures") or {}).items()
+        }
+
 
 def _resolve_time_range(
     spec: TraceQuerySpec,
@@ -448,6 +483,8 @@ class Runner:
         self_uuid: str,
         session_factory=None,
         trace_deletion: NativeTraceDeletion | None = None,
+        checkpoint_store: TaskCheckpointStore | None = None,
+        checkpoint_interval: int = DEFAULT_CHECKPOINT_INTERVAL,
     ) -> None:
         self.tasks = task_table
         self.jobs = job_table
@@ -465,6 +502,12 @@ class Runner:
         self._request_ledger = (
             TaskJudgeRequestLedger(session_factory) if session_factory is not None else None
         )
+        self._checkpoint_store = (
+            checkpoint_store
+            if checkpoint_store is not None
+            else (TaskCheckpointStore(session_factory) if session_factory is not None else None)
+        )
+        self._checkpoint_interval = int(checkpoint_interval)
         self._log = get_logger("runner")
         self._executor_cache: dict[str, Executor] = {}
         self._active_acc: _RunAcc | None = None
@@ -593,6 +636,16 @@ class Runner:
             self._execution_snapshot = None
             self._native_sources = {}
             self._close_executors()
+
+    def _flush_records_for_checkpoint(self) -> None:
+        if hasattr(self.records, "force_flush"):
+            if self.records.force_flush() is False:
+                raise RuntimeError("diagnosis record flush returned False before checkpoint")
+            return
+        writer = getattr(self.records, "writer", None)
+        if writer is not None and hasattr(writer, "force_flush"):
+            if writer.force_flush() is False:
+                raise RuntimeError("diagnosis record writer flush returned False before checkpoint")
 
     def _close_executors(self) -> None:
         for executor in self._executor_cache.values():
@@ -1091,10 +1144,57 @@ class Runner:
             ).strftime("%Y-%m-%d %H:%M:%S")
 
         saved_records = 0
-        total_batches = (len(keys) + pre_evaluate_batch_size - 1) // pre_evaluate_batch_size
+        start_offset = 0
+        checkpoint_enabled = (
+            self._checkpoint_store is not None
+            and self._checkpoint_interval > 0
+            and is_deterministic_rule_task(diagnosers)
+        )
+        inputs_digest = ""
+        snapshot_digest = ""
+        if checkpoint_enabled:
+            save_badcase_only = job_saves_badcase_only(getattr(job, "spec", None))
+            inputs_digest = compute_inputs_digest(keys)
+            snapshot_digest = compute_snapshot_digest(
+                task, job, diagnosers, save_badcase_only=save_badcase_only
+            )
+            raw_checkpoint = self._checkpoint_store.load(task.uuid)
+            if raw_checkpoint is not None:
+                try:
+                    validated_cp = validate_checkpoint(
+                        raw_checkpoint,
+                        task_uuid=task.uuid,
+                        inputs_digest=inputs_digest,
+                        snapshot_digest=snapshot_digest,
+                        total_samples=len(keys),
+                        checkpoint_interval=self._checkpoint_interval,
+                    )
+                except CheckpointExpiredError:
+                    self._log.warning(
+                        "runner.checkpoint_expired",
+                        task_uuid=task.uuid,
+                        attempt=task.attempt,
+                    )
+                else:
+                    acc.restore_checkpoint_state(validated_cp["acc_state"])
+                    saved_records = validated_cp["saved_records"]
+                    start_offset = validated_cp["completed_samples"]
+                    self._log.info(
+                        "runner.checkpoint_resumed",
+                        task_uuid=task.uuid,
+                        attempt=task.attempt,
+                        completed_samples=start_offset,
+                        total_samples=len(keys),
+                        saved_records=saved_records,
+                    )
+        remaining_keys = keys[start_offset:]
+        completed_samples = start_offset
+        total_batches = (
+            len(remaining_keys) + pre_evaluate_batch_size - 1
+        ) // pre_evaluate_batch_size
 
-        for batch_idx in range(0, len(keys), pre_evaluate_batch_size):
-            batch = keys[batch_idx : batch_idx + pre_evaluate_batch_size]
+        for batch_idx in range(0, len(remaining_keys), pre_evaluate_batch_size):
+            batch = remaining_keys[batch_idx : batch_idx + pre_evaluate_batch_size]
             batch_num = batch_idx // pre_evaluate_batch_size + 1
             pre_evaluate_rows = [
                 row for key in batch for row in phase1_rows_by_target.get(str(key), [])
@@ -1152,10 +1252,11 @@ class Runner:
                 )
                 for key in batch
             ]
-            acc.record_source(
-                "invalid",
-                sum(1 for target in eval_items if target.source_missing),
-            )
+            if not checkpoint_enabled:
+                acc.record_source(
+                    "invalid",
+                    sum(1 for target in eval_items if target.source_missing),
+                )
 
             self._log.info(
                 "runner.phase2_batch",
@@ -1172,7 +1273,52 @@ class Runner:
             )
 
             evaluate_started = time.perf_counter()
-            saved_records += self._evaluate_all(
+
+            def _on_sample_done(
+                trace_id: str, sample_saved: int, _grouped: dict[str, list[dict]] = grouped
+            ) -> None:
+                nonlocal completed_samples, saved_records
+                if stamps and acc.check_examples.get(""):
+                    group = acc.check_examples[""]
+                    sampled = {
+                        c.trace_id for entries in (group.skipped, group.evaluated) for c in entries
+                    }
+                    if trace_id in sampled:
+                        target_rows = phase1_rows_by_target.get(trace_id, [])
+                        if target_rows and all(
+                            all(row.get(k) == v for k, v in stamps.items())
+                            for rows in (target_rows, _grouped.get(trace_id, []))
+                            for row in rows
+                        ):
+                            acc.observed_window_ids.add(trace_id)
+                completed_samples += 1
+                saved_records += sample_saved
+                if completed_samples % self._checkpoint_interval == 0:
+                    self._flush_records_for_checkpoint()
+                    payload = build_checkpoint_payload(
+                        task_uuid=task.uuid,
+                        worker_uuid=self.self_uuid,
+                        task_attempt=task.attempt,
+                        inputs_digest=inputs_digest,
+                        snapshot_digest=snapshot_digest,
+                        total_samples=len(keys),
+                        completed_samples=completed_samples,
+                        last_trace_id=trace_id,
+                        saved_records=saved_records,
+                        acc_state=acc.to_checkpoint_state(),
+                        checkpoint_interval=self._checkpoint_interval,
+                    )
+                    self._checkpoint_store.commit(task.uuid, self.self_uuid, task.attempt, payload)
+                    self._log.info(
+                        "runner.checkpoint_committed",
+                        task_uuid=task.uuid,
+                        attempt=task.attempt,
+                        completed_samples=completed_samples,
+                        total_samples=len(keys),
+                        saved_records=saved_records,
+                    )
+
+            batch_saved = self._evaluate_all(
                 task,
                 job,
                 diagnosers,
@@ -1180,20 +1326,24 @@ class Runner:
                 acc=acc,
                 prepared=prepared,
                 record_source_projection=True,
+                record_source_invalid=checkpoint_enabled,
+                on_sample_done=_on_sample_done if checkpoint_enabled else None,
             )
-            if stamps and acc.check_examples.get(""):
-                group = acc.check_examples[""]
-                sampled = {
-                    c.trace_id for entries in (group.skipped, group.evaluated) for c in entries
-                }
-                for tid in sampled.intersection(batch):
-                    target_rows = phase1_rows_by_target.get(tid, [])
-                    if target_rows and all(
-                        all(row.get(k) == v for k, v in stamps.items())
-                        for rows in (target_rows, grouped.get(tid, []))
-                        for row in rows
-                    ):
-                        acc.observed_window_ids.add(tid)
+            if not checkpoint_enabled:
+                saved_records += batch_saved
+                if stamps and acc.check_examples.get(""):
+                    group = acc.check_examples[""]
+                    sampled = {
+                        c.trace_id for entries in (group.skipped, group.evaluated) for c in entries
+                    }
+                    for tid in sampled.intersection(batch):
+                        target_rows = phase1_rows_by_target.get(tid, [])
+                        if target_rows and all(
+                            all(row.get(k) == v for k, v in stamps.items())
+                            for rows in (target_rows, grouped.get(tid, []))
+                            for row in rows
+                        ):
+                            acc.observed_window_ids.add(tid)
             evaluate_elapsed_ms = round((time.perf_counter() - evaluate_started) * 1000)
             self._log.info(
                 "runner.batch_done",
@@ -1240,14 +1390,19 @@ class Runner:
         *,
         prepared=None,
         record_source_projection: bool = False,
+        record_source_invalid: bool = False,
+        on_sample_done=None,
     ) -> int:
         saved_records = 0
         save_badcase_only = job_saves_badcase_only(getattr(job, "spec", None))
         prepared = prepared or self._prepare_executors(diagnosers)
         for value in eval_items:
+            sample_saved = 0
             target = _coerce_evaluation_target(value)
             trace = target.trace
             source_missing = target.source_missing
+            if record_source_invalid and source_missing:
+                acc.record_source("invalid", 1)
             source_missing_reason = ExecutorFailure(
                 "source_unavailable",
                 "诊断轨迹缺少原始 Span",
@@ -1454,6 +1609,7 @@ class Runner:
                 )
                 self.records.write_record(record, attempt=task.attempt)
                 saved_records += 1
+                sample_saved += 1
                 self._log.debug(
                     "runner.record_written",
                     task_uuid=task.uuid,
@@ -1461,4 +1617,6 @@ class Runner:
                     target_id=record.target_id,
                     verdict=record.verdict.value,
                 )
+            if on_sample_done is not None:
+                on_sample_done(trace.trace_id, sample_saved)
         return saved_records
