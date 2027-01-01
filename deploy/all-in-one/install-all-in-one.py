@@ -667,21 +667,65 @@ def upgrade_origin(name):
     return original
 
 
-def migrate_copy(name, original, image, target, options, timeout):
+def migrate_copy(name, original, image, target, options, timeout, *, source_image=None):
     volume, network = upgraded_volume(name), name + "-upgrade-network"
+    export_volume = name + "-upgrade-export-vol"
     labels = upgrade_labels(name, original)
     flags = [arg for key, value in labels.items() for arg in ("--label", f"{key}={value}")]
     output("docker", "volume", "create", *flags, volume)
     if upgrade_origin(name) != original:
         raise ValueError("Refusing to copy over a foreign volume.")
-    # Retain each container until the next one references the volume. A prune
-    # during the handoff must never turn migration into a fresh install.
-    output("docker", "run", "--pull", "never", "--platform", target, "--network", "none",
-           "--name", name + "-upgrade-copy", *flags, "--entrypoint", "sh",
-           "--mount", f"type=volume,source={name}-data,target=/source,readonly,volume-nocopy",
-           "--mount", f"type=volume,source={volume},target=/copy,volume-nocopy",
-           image, "-ec", 'test -z "$(ls -A /copy)"; cp -a /source/. /copy/; '
-           'cmp /source/settings.json /copy/settings.json; sync -f /copy')
+    if source_image is None:
+        source_info = container_info(original)
+        source_image = source_info["Image"] if source_info else None
+    if source_image and source_image != image:
+        # Logical migration boundary for seekdb format changes (e.g. 1.4.0 -> 1.4.1):
+        # 1) Copy non-seekdb files only into the new volume (target seekdb starts empty).
+        # 2) Export aivision, signoz and agentlens with the OLD image from a working copy.
+        # 3) Import into the empty target seekdb with the NEW image without ever mounting
+        #    the original volume or the physical working copy into the target container.
+        output("docker", "volume", "create", *flags, export_volume)
+        output("docker", "run", "--pull", "never", "--platform", target, "--network", "none",
+               "--name", name + "-upgrade-copy", *flags, "--entrypoint", "sh",
+               "--mount", f"type=volume,source={name}-data,target=/source,readonly,volume-nocopy",
+               "--mount", f"type=volume,source={volume},target=/copy,volume-nocopy",
+               "--mount", f"type=volume,source={export_volume},target=/export,volume-nocopy",
+               source_image, "-ec",
+               'test -z "$(ls -A /copy)" && test -z "$(ls -A /export)"; '
+               'for item in /source/*; do '
+               '  base=$(basename "$item"); '
+               '  if [ "$base" = "seekdb" ]; then continue; fi; '
+               '  cp -a "$item" "/copy/$base"; '
+               'done; '
+               'mkdir -p /copy/seekdb /export/work /export/dump; '
+               'cp -a /source/seekdb/. /export/work/; '
+               'cmp /source/settings.json /copy/settings.json; '
+               'sync -f /copy /export')
+        migrate_script = str(Path(__file__).resolve().with_name("seekdb_migrate.py"))
+        output("docker", "run", "--pull", "never", "--platform", target, "--network", "none",
+               "--name", name + "-upgrade-export", *flags, "--entrypoint", "python3",
+               "--mount", f"type=bind,source={migrate_script},target=/opt/seekdb_migrate.py,readonly",
+               "--mount", f"type=volume,source={export_volume},target=/export,volume-nocopy",
+               source_image, "/opt/seekdb_migrate.py", "export",
+               "--data-dir", "/export/work", "--export-dir", "/export/dump")
+        output("docker", "run", "--pull", "never", "--platform", target, "--network", "none",
+               "--rm", *flags, "--entrypoint", "python3",
+               "--mount", f"type=bind,source={migrate_script},target=/opt/seekdb_migrate.py,readonly",
+               "--mount", f"type=volume,source={export_volume},target=/export,readonly,volume-nocopy",
+               "--mount", f"type=volume,source={volume},target=/copy,volume-nocopy",
+               image, "/opt/seekdb_migrate.py", "import",
+               "--export-dir", "/export/dump",
+               "--target-dir", "/copy/seekdb",
+               "--source-dir", "/nonexistent-original-source")
+    else:
+        # Retain each container until the next one references the volume. A prune
+        # during the handoff must never turn migration into a fresh install.
+        output("docker", "run", "--pull", "never", "--platform", target, "--network", "none",
+               "--name", name + "-upgrade-copy", *flags, "--entrypoint", "sh",
+               "--mount", f"type=volume,source={name}-data,target=/source,readonly,volume-nocopy",
+               "--mount", f"type=volume,source={volume},target=/copy,volume-nocopy",
+               image, "-ec", 'test -z "$(ls -A /copy)"; cp -a /source/. /copy/; '
+               'cmp /source/settings.json /copy/settings.json; sync -f /copy')
     # seekdb needs a non-loopback interface. Keep migrations off the serving
     # bridge, without published ports or outbound access.
     output("docker", "network", "create", "--internal", *flags, network)
@@ -766,7 +810,7 @@ def recover_upgrade(name, target, timeout):
         if live["Config"]["Labels"].get(UPGRADE_FROM) != original or live["State"]["Status"] != "created":
             raise ValueError("An instance may already have accepted writes. Refusing to roll back.")
         output("docker", "container", "rm", live["Id"])
-    for suffix in ("-upgrade-check", "-upgrade-copy"):
+    for suffix in ("-upgrade-check", "-upgrade-export", "-upgrade-copy"):
         helper = container_info(name + suffix)
         if helper:
             labels = helper["Config"]["Labels"]
@@ -829,7 +873,7 @@ def upgrade(args, manifest, image):
     original = info["Id"]
     options = source_options(info)
     require_exclusive_volume(name, original)
-    for suffix in ("-before-upgrade", "-upgrading", "-upgrade-check", "-upgrade-copy"):
+    for suffix in ("-before-upgrade", "-upgrading", "-upgrade-check", "-upgrade-export", "-upgrade-copy"):
         if container_info(name + suffix):
             raise ValueError(f"Reserved container {name + suffix} already exists.")
     for kind, resource in (("volume", upgraded_volume(name)), ("network", name + "-upgrade-network")):
@@ -852,6 +896,11 @@ def upgrade(args, manifest, image):
                 or upgrade_origin(name) != original):
             raise ValueError("The source instance or migration volume changed before cutover.")
         output("docker", "container", "rm", stage, name + "-upgrade-copy")
+        if container_info(name + "-upgrade-export"):
+            output("docker", "container", "rm", name + "-upgrade-export")
+        export_vol = name + "-upgrade-export-vol"
+        if export_vol in output("docker", "volume", "ls", "--format", "{{.Name}}").splitlines():
+            output("docker", "volume", "rm", export_vol)
         output("docker", "network", "rm", name + "-upgrade-network")
         # Another process may have taken either installed port during migration.
         # Check at the last reversible point. Docker binds them only on start.
