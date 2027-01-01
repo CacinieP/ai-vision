@@ -69,14 +69,51 @@ class SeekdbMigrateUnitTests(unittest.TestCase):
         for value in samples:
             self.assertEqual(sm.decode_value(sm.encode_value(value)), value)
 
-    def test_views_and_generated_columns_cannot_disappear_silently(self):
+    def test_non_table_objects_still_fail_closed(self):
         cursor = Mock()
         cursor.fetchall.return_value = [("view1", "VIEW")]
         with self.assertRaisesRegex(ValueError, "non-table"):
             sm._list_tables(cursor, "aivision")
-        cursor.fetchall.return_value = [("v", "int", "NO", "", None, "VIRTUAL GENERATED")]
-        with self.assertRaisesRegex(ValueError, "generated column"):
-            sm._table_columns(cursor, "aivision", "projects")
+
+    def test_generated_columns_are_verified_but_not_inserted(self):
+        ddl = ("CREATE TABLE projections (id INT, billable INT AS (calls > 0) STORED, "
+               "calls INT, doubled INT AS (calls * 2) VIRTUAL)")
+        version, databases, tables = [("seekdb",)], [("signoz",)], [("projections", "BASE TABLE")]
+        columns = [
+            ("id", "int", "NO", "", None, "auto_increment"),
+            ("billable", "int", "YES", "", None, "STORED GENERATED"),
+            ("calls", "int", "NO", "", None, "DEFAULT_GENERATED"),
+            ("doubled", "int", "YES", "", None, "virtual generated"),
+        ]
+        rows = [(7, 1, 3, 6)]
+        source = Mock()
+        source.cursor.return_value.fetchall.side_effect = [
+            version, databases, tables, [("projections", ddl)], columns, rows,
+        ]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dump = root / "export"
+            manifest = sm.export_databases(
+                root / "old", dump, databases=("signoz",), opener=lambda _: (None, source, "1.4.0.post2")
+            )
+            spec = manifest["databases"]["signoz"]["tables"]["projections"]
+            self.assertEqual(spec["columns"], ["id", "billable", "calls", "doubled"])
+            self.assertEqual(spec["generated_columns"], ["billable", "doubled"])
+            self.assertEqual(spec["create_sql"], ddl)
+
+            def restore(path, layout, observed):
+                target = Mock()
+                target.cursor.return_value.fetchall.side_effect = [version, databases, tables, layout, observed]
+                sm.import_databases(dump, root / path, root / "old", opener=lambda _: (None, target, "1.4.1.post3"))
+                return target.cursor.return_value.execute
+
+            execute = restore("new", columns, rows)
+            execute.assert_any_call(ddl)
+            execute.assert_any_call("INSERT INTO `signoz`.`projections` (`id`, `calls`) VALUES (7, 3)")
+            with self.assertRaisesRegex(ValueError, "Row digest mismatch"):
+                restore("wrong-value", columns, [(7, 0, 3, 6)])
+            with self.assertRaisesRegex(ValueError, "Generated column mismatch"):
+                restore("wrong-schema", [(row[0],) for row in columns], rows)
 
     def test_opened_instance_owns_connection_and_closes_on_failure(self):
         driver = Mock()
@@ -222,6 +259,7 @@ class SeekdbMigrateUnitTests(unittest.TestCase):
                 opener=lambda _: (None, FakeConn(src_store, "1.4.0-seekdb"), "1.4.0.post2"),
             )
             self.assertEqual(sorted(manifest["databases"].keys()), ["agentlens", "aivision", "signoz"])
+            self.assertNotIn("generated_columns", manifest["databases"]["signoz"]["tables"]["traces"])
 
             # Pre-cutover failure leaves source intact
             fail_store: dict = {}

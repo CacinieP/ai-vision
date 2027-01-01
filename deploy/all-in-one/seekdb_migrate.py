@@ -192,12 +192,15 @@ def _list_databases(cursor: Any) -> set[str]:
     return {str(row[0]) for row in _query_all(cursor, "SHOW DATABASES")}
 
 
-def _table_columns(cursor: Any, db_name: str, table: str) -> list[str]:
+def _table_columns(cursor: Any, db_name: str, table: str) -> tuple[list[str], list[str]]:
     rows = _query_all(cursor, f"SHOW COLUMNS FROM {quote_ident(db_name)}.{quote_ident(table)}")
-    for row in rows:
-        if len(row) >= 6 and re.search(r"\b(?:STORED|VIRTUAL) GENERATED\b", str(row[5]), re.I):
-            raise ValueError(f"Unsupported generated column in {db_name}.{table}")
-    return [str(row[0]) for row in rows]
+    # SigNoz stores computed projections. Retain them in SELECT and in the
+    # digest, but let the destination engine compute them from the original DDL.
+    generated = [
+        str(row[0]) for row in rows
+        if len(row) >= 6 and re.search(r"\b(?:STORED|VIRTUAL)\s+GENERATED\b", str(row[5]), re.I)
+    ]
+    return [str(row[0]) for row in rows], generated
 
 
 def _list_tables(cursor: Any, db_name: str) -> list[str]:
@@ -236,7 +239,7 @@ def export_databases(
                     cursor, f"SHOW CREATE TABLE {quote_ident(db_name)}.{quote_ident(table)}"
                 )
                 create_sql = str(ddl_rows[0][1])
-                columns = _table_columns(cursor, db_name, table)
+                columns, generated = _table_columns(cursor, db_name, table)
                 col_list = ", ".join(quote_ident(c) for c in columns)
                 cursor.execute(
                     f"SELECT {col_list} FROM {quote_ident(db_name)}.{quote_ident(table)}"
@@ -250,6 +253,7 @@ def export_databases(
                 tables_meta[table] = {
                     "create_sql": create_sql,
                     "columns": columns,
+                    **({"generated_columns": generated} if generated else {}),
                     "row_count": len(encoded_rows),
                     "row_sha256": canonical_row_digest(encoded_rows),
                     "next_auto_increment": _extract_auto_increment(create_sql),
@@ -287,7 +291,9 @@ def _verify_loaded_databases(
         db_summary: dict[str, Any] = {}
         for table in expected_tables:
             spec = db_spec["tables"][table]
-            columns = _table_columns(cursor, db_name, table)
+            columns, generated = _table_columns(cursor, db_name, table)
+            if generated != spec.get("generated_columns", []):
+                raise ValueError(f"Generated column mismatch in {db_name}.{table}")
             if columns != spec["columns"]:
                 raise ValueError(
                     f"Column mismatch in {db_name}.{table}: got {columns}, want {spec['columns']}"
@@ -350,10 +356,16 @@ def import_databases(
                     line for line in data_path.read_text(encoding="utf-8").splitlines() if line
                 ]
                 if lines:
-                    col_list = ", ".join(quote_ident(c) for c in columns)
+                    # Earlier v1 exports rejected generated columns, so absent
+                    # metadata means every column was writable.
+                    generated = set(spec.get("generated_columns", []))
+                    writable = [i for i, column in enumerate(columns) if column not in generated]
+                    col_list = ", ".join(quote_ident(columns[i]) for i in writable)
                     for line in lines:
-                        values = [decode_value(v) for v in json.loads(line)]
-                        literals = ", ".join(sql_literal(v) for v in values)
+                        values = json.loads(line)
+                        if len(values) != len(columns):
+                            raise ValueError(f"Row width mismatch in {db_name}.{table}")
+                        literals = ", ".join(sql_literal(decode_value(values[i])) for i in writable)
                         insert_sql = (
                             f"INSERT INTO {quote_ident(db_name)}.{quote_ident(table)} "
                             f"({col_list}) VALUES ({literals})"
