@@ -79,10 +79,21 @@ jobs:
           image = json.loads(Path("deploy/config/release-dependencies.json").read_text())["signoz"]["image"]
           assert image == "ghcr.io/ob-labs/signoz-ob@sha256:7949c2f2a22ab3fb680ecb86b3259e623893a5a415611f28cb48dfa5b92c8597"
           print("Using pinned backend", image)
-          owner._command("docker", "pull", "--platform", "linux/amd64", image, timeout=600)
+          def pull(*args, **kwargs):
+              for attempt in range(4):
+                  try:
+                      return owner._command(*args, **kwargs)
+                  except subprocess.SubprocessError:
+                      if attempt == 3:
+                          raise
+                      print("Retrying image pull", attempt + 1)
+                      time.sleep(10 * (attempt + 1))
+          pull("docker", "pull", "--platform", "linux/amd64", image, timeout=600)
 
           def share_ports(*args, **kwargs):
               # SigNoz joins this disposable DB's network namespace. Only loopback is published.
+              if args[:2] == ("docker", "pull"):
+                  return pull(*args, **kwargs)
               if args[:2] == ("docker", "run"):
                   args = (*args[:-1], "-p", "127.0.0.1::8080", args[-1])
               return owner._command(*args, **kwargs)
@@ -129,13 +140,18 @@ jobs:
                       raise RuntimeError("SigNoz did not become ready")
                   print("SigNoz ready, starting gateway and replay checks")
                   env = harness["_sanitized_env"](db.options, database, backend, config)
-                  env.update(OTEL_SDK_DISABLED="false", PYTHONPATH=str(al / "src"),
+                  diagnostics = Path(tmp) / "diagnostics"
+                  env.update(OTEL_SDK_DISABLED="false", PYTHONPATH=str(al / "src"), QA_DIAGNOSTICS=str(diagnostics),
                       QA_GATEWAY=str(Path(os.environ["RUNNER_TEMP"]) / "qa-antcollector"),
                       SIGNOZ_INGEST_ENDPOINT="http://" + port, SIGNOZ_INGEST_INTERNAL_KEY=key)
                   result = harness["_child"](al / ".venv/bin/python", "pytest",
                       ["tests/unit/infra/ob/test_checkpoint_record_qa.py", "-o", "addopts=", "-q", "--tb=short"],
                       cwd=al, env=env, timeout=600)
                   print(backend, result)
+                  if diagnostics.exists():
+                      for row in diagnostics.read_text().splitlines()[:3]:
+                          if re.fullmatch(r"(setup|seed_control|seed_resume|runner|runner_result|read_count|read_records|reclaim|compare) [A-Za-z]+(Error|Exception) [0-9]{1,4} -?[0-9]{1,6}", row):
+                              print("stage exception line rows", row)
                   if result["exit_code"] or result["skipped"] or result["passed"] != 3:
                       raise RuntimeError("SigNoz tests failed or skipped")
                   print("Real Antcollector and SigNoz. Crash 67, resume 61. Physical/logical records 107/100, 21/20, 0/0. All stats match.")

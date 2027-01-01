@@ -5,6 +5,7 @@ import secrets
 import socket
 import subprocess
 import time
+import traceback
 from pathlib import Path
 from uuid import uuid4
 
@@ -81,11 +82,32 @@ print(value)
 
 @pytest.mark.parametrize(("expected", "duplicates"), [(100, 7), (20, 1), (0, 0)])
 def test_real_signoz(monkeypatch, engine, session, gateway, expected, duplicates):
+    state = {"phase": "setup", "rows": -1}
+    try:
+        run_case(monkeypatch, engine, gateway, expected, duplicates, state)
+    except Exception as exc:
+        lines = [
+            frame.lineno
+            for frame in traceback.extract_tb(exc.__traceback__)
+            if frame.filename == __file__
+        ]
+        with Path(os.environ["QA_DIAGNOSTICS"]).open("a") as log:
+            print(
+                state["phase"],
+                type(exc).__name__,
+                lines[-1] if lines else 0,
+                state["rows"],
+                file=log,
+            )
+        raise
+
+
+def run_case(monkeypatch, engine, gateway, expected, duplicates, state):
     reader, org, token = gateway
     sf = make_session_factory(engine)
     trace_ids, job, dataset, diagnosers, spec = cp._make_fixture(expected != 100)
     bad = set(range(5, 101, 5)) if expected else set()
-    ctrl, resumed = str(uuid4()), str(uuid4())
+    ctrl, resumed = uuid4().hex, uuid4().hex
 
     def count(task):
         return int(
@@ -104,6 +126,7 @@ def test_real_signoz(monkeypatch, engine, session, gateway, expected, duplicates
         records = DiagnosisRecordStore(
             reader, writer, table="signoz_traces", dialect=SignozObDialect(org_id=org)
         )
+        state["phase"] = "runner"
         try:
             evaluated, task = cp._run_with_runner(
                 sf=sf,
@@ -131,14 +154,20 @@ def test_real_signoz(monkeypatch, engine, session, gateway, expected, duplicates
                 if crash
                 else expected + (duplicates if attempt == 2 else 0)
             )
+            state["phase"] = "read_count"
             deadline = time.monotonic() + 45
-            while count(task_id) < target and time.monotonic() < deadline:
+            state["rows"] = count(task_id)
+            while state["rows"] < target and time.monotonic() < deadline:
                 time.sleep(0.25)
-            assert count(task_id) == target
+                state["rows"] = count(task_id)
+            assert state["rows"] == target
+            state["phase"] = "runner_result"
         assert evaluated == (trace_ids if attempt == 1 else trace_ids[60:])
         assert task.status == cp.TaskStatus.SUCCEEDED
         assert f"saved_records={expected}" in task.msg
+        state["phase"] = "read_records"
         rows = records.query_records(job.uuid, task_uuid=task_id)
+        state["rows"] = len(rows)
         assert len(rows) == len({r.uuid for r in rows}) == expected
         assert all(
             int(r._attempt) == (1 if r.target_id <= trace_ids[59] else attempt) for r in rows
@@ -153,18 +182,23 @@ def test_real_signoz(monkeypatch, engine, session, gateway, expected, duplicates
             for r in rows
         )
 
+    state["phase"] = "seed_control"
     cp._seed_task(sf, ctrl, worker="ctrl")
     control = execute(ctrl, "ctrl", 1)
+    state["phase"] = "seed_resume"
     cp._seed_task(sf, resumed)
     with pytest.raises(cp._CrashAfter, match="sample 67"):
         execute(resumed, "w1", 1, crash=True)
+    state["phase"] = "reclaim"
     assert cp.TaskCheckpointStore(sf).load(resumed)["completed_samples"] == 60
     with sf() as txn:
         tt = cp.TaskTable(txn)
         assert tt.reset_orphaned_by_worker("w1", max_task_attempts=2) == (1, 0)
         assert tt.cas_dispatch(resumed, "w2")
         assert tt.cas_start_running(resumed, "w2")
-    assert execute(resumed, "w2", 2) == control
+    recovered = execute(resumed, "w2", 2)
+    state["phase"] = "compare"
+    assert recovered == control
     # Wait past a gateway batch period before final duplicate and zero-row checks.
     time.sleep(1.5)
     assert count(ctrl) == expected
