@@ -484,3 +484,70 @@ def test_eligibility_requires_all_rule_diagnosers_and_attempt_limit_preserved():
         rescued, failed = TaskTable(session).reset_orphaned_by_worker("w1", max_task_attempts=2)
         assert (rescued, failed) == (0, 1)
         assert TaskTable(session).get_by_uuid("task-limit").status == TaskStatus.FAILED
+
+
+@pytest.mark.parametrize(
+    ("failure", "confirmed"),
+    [("rejected", 10), ("exception", 10), ("dropped", 10), ("tail", 90), ("dry-run", 0)],
+)
+def test_sdk_queue_drain_does_not_acknowledge_missing_records(monkeypatch, failure, confirmed):
+    from opentelemetry.sdk.trace.export import SpanExportResult
+
+    from agentlens.infra.antcollector.client import HttpAntcollectorClient, OTLPSpanExporter
+    from agentlens.infra.signoz.client import InMemorySignozClient
+    from agentlens.service.diagnosis_record_store import DiagnosisRecordStore
+
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    received = []
+    missing = f"trace-{confirmed + 1:03d}"
+
+    def export(_exporter, spans):
+        if any(s.attributes["target_id"] == missing for s in spans):
+            if failure in ("rejected", "tail"):
+                return SpanExportResult.FAILURE
+            if failure == "exception":
+                raise RuntimeError("collector unavailable")
+        received.extend(s.attributes["target_id"] for s in spans)
+        return SpanExportResult.SUCCESS
+
+    monkeypatch.setattr(OTLPSpanExporter, "export", export)
+    endpoint = "" if failure == "dry-run" else "http://collector.invalid/v1/traces"
+    writer = HttpAntcollectorClient(endpoint)
+    if failure == "dropped":
+        # A span dropped before export cannot be recovered by force_flush().
+        write = writer.write_span
+
+        def drop_one(table, name, attributes, body):
+            if attributes["target_id"] != missing:
+                write(table, name, attributes, body)
+
+        monkeypatch.setattr(writer, "write_span", drop_one)
+    records = DiagnosisRecordStore(InMemorySignozClient(), writer, table="traces")
+    trace_ids, job, dataset, diagnosers, spec = _make_fixture(False)
+    _, sf = _make_sqlite_env()
+    _seed_task(sf, "task-sdk-flush")
+    try:
+        with pytest.raises(RuntimeError, match="unconfirmed diagnosis records"):
+            _run_with_runner(
+                sf=sf,
+                task_uuid="task-sdk-flush",
+                worker="w1",
+                attempt=1,
+                job=job,
+                dataset=dataset,
+                diagnosers=diagnosers,
+                spec=spec,
+                traces=_FakeTraceStore(trace_ids[:95]),
+                records=records,
+                bad_indices=set(),
+                monkeypatch=monkeypatch,
+            )
+        assert received[:confirmed] == trace_ids[:confirmed]
+        assert missing not in received
+        checkpoint = TaskCheckpointStore(sf).load("task-sdk-flush")
+        if confirmed:
+            assert checkpoint["completed_samples"] == confirmed
+        else:
+            assert checkpoint is None
+    finally:
+        writer.close()

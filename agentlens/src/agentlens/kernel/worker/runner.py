@@ -66,6 +66,7 @@ from agentlens.domain.task_stats import (
     record_source,
 )
 from agentlens.domain.trace_source import NativeTraceSource
+from agentlens.infra.antcollector import HttpAntcollectorClient
 from agentlens.infra.llm_judge.attempts import AttemptAuditError
 from agentlens.infra.ob.judge_request_ledger import TaskJudgeRequestLedger, logical_case_key
 from agentlens.infra.ob.tables.dataset_table import DatasetTable
@@ -1187,6 +1188,20 @@ class Runner:
                         total_samples=len(keys),
                         saved_records=saved_records,
                     )
+        # A replacement attempt only exports records after the restored prefix.
+        restored_records = saved_records
+        writer = getattr(self.records, "writer", None)
+        exports = (
+            writer.track_record_exports(task.uuid, task.attempt)
+            if checkpoint_enabled and isinstance(writer, HttpAntcollectorClient)
+            else None
+        )
+
+        def confirm_records() -> None:
+            self._flush_records_for_checkpoint()
+            if exports is not None and exports.count != saved_records - restored_records:
+                raise RuntimeError("unconfirmed diagnosis records before checkpoint or completion")
+
         remaining_keys = keys[start_offset:]
         completed_samples = start_offset
         total_batches = (
@@ -1294,7 +1309,7 @@ class Runner:
                 completed_samples += 1
                 saved_records += sample_saved
                 if completed_samples % self._checkpoint_interval == 0:
-                    self._flush_records_for_checkpoint()
+                    confirm_records()
                     payload = build_checkpoint_payload(
                         task_uuid=task.uuid,
                         worker_uuid=self.self_uuid,
@@ -1352,6 +1367,10 @@ class Runner:
                 evaluate_elapsed_ms=evaluate_elapsed_ms,
                 stats_only_batch=stats_only_batch,
             )
+
+        # A partial tail has no checkpoint, but still needs confirmation before success.
+        if checkpoint_enabled and completed_samples % self._checkpoint_interval:
+            confirm_records()
 
         if not self.tasks.mark_succeeded(
             task.uuid,
