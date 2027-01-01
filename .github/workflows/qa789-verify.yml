@@ -1,0 +1,91 @@
+name: AgentLens checkpoint and append-only records (789)
+on:
+  push:
+    branches: [qa/ob-789-records-0102-after]
+
+permissions:
+  contents: read
+
+jobs:
+  records:
+    if: github.repository == 'CacinieP/ai-vision' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: seekdb
+            image: oceanbase/seekdb@sha256:4db4961869d554313520d6081fca29265ba6da6db7313311bd8acbed771a956b
+          - backend: oceanbase
+            image: oceanbase/oceanbase-ce@sha256:eaa2c3b3513fa21e4a658f197c1deb93c9d6b6eb742cfa5ef0f085f82b9cec54
+    env:
+      BACKEND: ${{ matrix.backend }}
+      IMAGE: ${{ matrix.image }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: qa
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: source
+          ref: 2fc9e674c6091a65ab5dc13042ef4611ae51f9ed
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          enable-cache: false
+          python-version: '3.12'
+      - name: Install locked AgentLens, one disposable test and the Docker harness driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C source rev-parse HEAD)" = 2fc9e674c6091a65ab5dc13042ef4611ae51f9ed
+          git -C source log -1 --format='PR source %H'
+          cp qa/test_checkpoint_record_qa.py source/agentlens/tests/unit/infra/ob/
+          python -m pip install mysql-connector-python==9.6.0
+          cd source/agentlens
+          uv sync --frozen --extra dev --python 3.12
+      - name: Check 100, 20, 0 records against uninterrupted runs after recovery from sample 67
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import os, runpy, tempfile
+          from pathlib import Path
+          harness = runpy.run_path("ai-vision/agent-plugins/tests/diagnostics_e2e/docker_database.py")
+          backend = os.environ["BACKEND"]
+          db = harness["OwnedDatabase"](backend, os.environ["IMAGE"])
+          al = Path("agentlens").resolve()
+          with tempfile.TemporaryDirectory(prefix="qa789_") as tmp, db:
+              database = db.create_empty()
+              config = Path(tmp) / "owned-db.json"
+              harness["_private_json"](config, {**{k: db.options[k] for k in ("host", "port", "user", "password")}, "database": database})
+              env = harness["_sanitized_env"](db.options, database, backend, config)
+              env["OTEL_SDK_DISABLED"] = "false"
+              env["PYTHONPATH"] = str(al / "src")
+              result = harness["_child"](al / ".venv/bin/python", "pytest",
+                  ["tests/unit/infra/ob/test_checkpoint_record_qa.py", "-o", "addopts=", "-q", "--tb=short"],
+                  cwd=al, env=env, timeout=600)
+              print(backend, result)
+              if result["exit_code"] or result["skipped"] or result["passed"] != 4:
+                  raise RuntimeError("Checkpoint replay tests failed or skipped")
+              print("Crash after 67, checkpoint 60, resume 61. Physical/logical rows: 107/100, 21/20, 0/0. Control stats and records match.")
+              print("Rejected export of records 11-20 stopped progress at 10. Simulated orphan was reclaimed before failure finalization. Attempt 2 resumed at 11 with 100/100 confirmed.")
+              env["OTEL_SDK_DISABLED"] = "true"
+              regressions = harness["_child"](al / ".venv/bin/python", "pytest",
+                  ["tests/unit/infra/ob/test_task_checkpoint.py", "tests/unit/infra/antcollector/",
+                   "tests/unit/service/test_ingest_exporter.py", "tests/unit/kernel/worker/",
+                   "tests/unit/service/test_diagnosis_record_store.py", "-o", "addopts=", "-q", "--tb=short"],
+                  cwd=al, env=env, timeout=600)
+              print(backend, "affected suites", regressions)
+              if regressions["exit_code"] or regressions["skipped"] or regressions["passed"] < 231:
+                  raise RuntimeError("Affected unit tests failed or skipped")
+          assert db.cleanup["container_removed"]
+          PY
