@@ -12,6 +12,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import seekdb_migrate as sm  # noqa: E402
@@ -67,6 +68,43 @@ class SeekdbMigrateUnitTests(unittest.TestCase):
         ]
         for value in samples:
             self.assertEqual(sm.decode_value(sm.encode_value(value)), value)
+
+    def test_views_and_generated_columns_cannot_disappear_silently(self):
+        cursor = Mock()
+        cursor.fetchall.return_value = [("view1", "VIEW")]
+        with self.assertRaisesRegex(ValueError, "non-table"):
+            sm._list_tables(cursor, "aivision")
+        cursor.fetchall.return_value = [("v", "int", "NO", "", None, "VIRTUAL GENERATED")]
+        with self.assertRaisesRegex(ValueError, "generated column"):
+            sm._table_columns(cursor, "aivision", "projects")
+
+    def test_opened_instance_owns_connection_and_closes_on_failure(self):
+        driver = Mock()
+        instance = driver.open.return_value
+        instance.connect.side_effect = RuntimeError("unavailable")
+        with patch.dict(sys.modules, {"pylibseekdb": driver}), \
+                patch.object(sm.importlib.metadata, "version", return_value="1.4.1.post3"):
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                sm._default_open_seekdb(Path("isolated"))
+        instance.close.assert_called_once_with()
+        driver.connect.assert_not_called()
+
+    def test_version_mismatch_and_sql_failure_release_instance(self):
+        for version in ("1.4.0.post20", "1.4.0.post2"):
+            with self.subTest(version=version):
+                released = []
+                instance, conn, cursor = Mock(), Mock(), Mock()
+                instance.close.side_effect = lambda: released.append("instance")
+                conn.close.side_effect = lambda: released.append("connection")
+                cursor.close.side_effect = lambda: released.append("cursor")
+                conn.cursor.return_value = cursor
+                with self.assertRaisesRegex(ValueError, "Expected pylibseekdb|query failure"):
+                    with sm._session(lambda _: (instance, conn, version), Path("test"), "1.4.0.post2"):
+                        raise ValueError("query failure")
+                expected = ["connection", "instance"]
+                if version == "1.4.0.post2":
+                    expected.insert(0, "cursor")
+                self.assertEqual(released, expected)
 
     def test_fake_logical_migration_and_pre_cutover_failure(self) -> None:
         class FakeCursor:
@@ -235,8 +273,8 @@ class SeekdbNativeRehearsalTests(unittest.TestCase):
             # Seed source instance with 1.4.0.post2 (account, project, settings, SpaceKey, 2 traces)
             seed_code = """
 import json, sys, pylibseekdb
-pylibseekdb.open(db_dir=sys.argv[1])
-conn = pylibseekdb.connect()
+instance = pylibseekdb.open(db_dir=sys.argv[1])
+conn = instance.connect()
 cur = conn.cursor()
 for db in ("aivision", "signoz", "agentlens"):
     cur.execute(f"CREATE DATABASE IF NOT EXISTS `{db}` DEFAULT CHARACTER SET utf8mb4")
@@ -255,7 +293,7 @@ cur.execute("INSERT INTO `diagnosis_rules` (`rule_name`) VALUES ('tool-success')
 conn.commit()
 import importlib.metadata
 print(json.dumps({"version": importlib.metadata.version("pylibseekdb")}))
-cur.close(); conn.close()
+cur.close(); conn.close(); instance.close()
 """
             subprocess.run([old_py, "-c", seed_code, str(src_dir)], check=True)
             shutil.copytree(src_dir, work_copy)
@@ -301,19 +339,28 @@ cur.close(); conn.close()
                 capture_output=True, text=True,
             )
             self.assertNotEqual(fail_res.returncode, 0)
+            self.assertIn("Simulated pre-cutover import failure after 1 table(s).", fail_res.stderr)
             orig_check = """
 import json, sys, pylibseekdb
-pylibseekdb.open(db_dir=sys.argv[1])
-conn = pylibseekdb.connect(); cur = conn.cursor()
+instance = pylibseekdb.open(db_dir=sys.argv[1])
+conn = instance.connect(); cur = conn.cursor()
 cur.execute("USE `signoz`")
 cur.execute("SELECT `trace_id`, `operation_name`, `status` FROM `traces` ORDER BY `trace_id`")
-print(json.dumps(cur.fetchall()))
-cur.close(); conn.close()
+rows = cur.fetchall()
+cur.execute("INSERT INTO `traces` VALUES ('rollback-check', 'probe', 'OK', 'sk-orig-678')")
+conn.commit()
+cur.execute("SELECT COUNT(*) FROM `traces` WHERE trace_id = 'rollback-check'")
+assert int(cur.fetchone()[0]) == 1
+print(json.dumps(rows))
+cur.close(); conn.close(); instance.close()
 """
             orig_rows = json.loads(
                 subprocess.run([old_py, "-c", orig_check, str(src_dir)], check=True, capture_output=True, text=True).stdout
             )
-            self.assertEqual(len(orig_rows), 2)
+            self.assertEqual(orig_rows, [
+                ["trace-err-002", "retrieve_policy", "ERROR"],
+                ["trace-ok-001", "chat.complete", "OK"],
+            ])
 
             # Real logical import into empty target with NEW engine (1.4.1.post3)
             import_res = subprocess.run(
@@ -334,8 +381,8 @@ cur.close(); conn.close()
             # Write third trace with original SpaceKey, close, reopen, verify account/project/settings/3 traces
             write_third = """
 import json, sys, pylibseekdb
-pylibseekdb.open(db_dir=sys.argv[1])
-conn = pylibseekdb.connect(); cur = conn.cursor()
+instance = pylibseekdb.open(db_dir=sys.argv[1])
+conn = instance.connect(); cur = conn.cursor()
 cur.execute("USE `aivision`")
 cur.execute("SELECT `space_key`, `agent_mode` FROM `projects` LIMIT 1")
 space_key, agent_mode = cur.fetchone()
@@ -343,13 +390,13 @@ assert space_key == "sk-orig-678" and agent_mode == "enhanced"
 cur.execute("USE `signoz`")
 cur.execute(f"INSERT INTO `traces` VALUES ('trace-post-003', 'verify.cutover', 'OK', '{space_key}')")
 conn.commit()
-cur.close(); conn.close()
+cur.close(); conn.close(); instance.close()
 """
             subprocess.run([new_py, "-c", write_third, str(dst_dir)], check=True)
             reopen_verify = """
 import json, sys, pylibseekdb
-pylibseekdb.open(db_dir=sys.argv[1])
-conn = pylibseekdb.connect(); cur = conn.cursor()
+instance = pylibseekdb.open(db_dir=sys.argv[1])
+conn = instance.connect(); cur = conn.cursor()
 cur.execute("USE `aivision`")
 cur.execute("SELECT `email` FROM `accounts`")
 email = cur.fetchone()[0]
@@ -359,7 +406,7 @@ cur.execute("USE `signoz`")
 cur.execute("SELECT `trace_id`, `operation_name`, `status` FROM `traces` ORDER BY `trace_id`")
 traces = [list(r) for r in cur.fetchall()]
 print(json.dumps({"email": email, "project": project, "traces": traces}))
-cur.close(); conn.close()
+cur.close(); conn.close(); instance.close()
 """
             final_state = json.loads(
                 subprocess.run([new_py, "-c", reopen_verify, str(dst_dir)], check=True, capture_output=True, text=True).stdout

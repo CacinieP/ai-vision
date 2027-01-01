@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, time as dt_time
 from decimal import Decimal
 import hashlib
@@ -148,14 +149,29 @@ def _extract_auto_increment(create_sql: str) -> int | None:
 def _default_open_seekdb(data_dir: Path) -> tuple[Any, Any, str]:
     import pylibseekdb  # type: ignore[import-not-found]
 
+    pkg_version = importlib.metadata.version("pylibseekdb")
+    instance = pylibseekdb.open(db_dir=str(data_dir))
     try:
-        pkg_version = importlib.metadata.version("pylibseekdb")
-    except importlib.metadata.PackageNotFoundError:
-        pkg_version = str(getattr(pylibseekdb, "__version__", "unknown"))
-    if hasattr(pylibseekdb, "open"):
-        pylibseekdb.open(db_dir=str(data_dir))
-    conn = pylibseekdb.connect()
-    return pylibseekdb, conn, pkg_version
+        return instance, instance.connect(), pkg_version
+    except BaseException:
+        instance.close()
+        raise
+
+
+@contextmanager
+def _session(opener, directory: Path, expected: str | None = None):
+    # Keep the instance alive until its connection and cursor have closed.
+    with ExitStack() as stack:
+        instance, conn, version = opener(directory)
+        if instance is not None:
+            stack.callback(instance.close)
+        stack.callback(conn.close)
+        if expected and version != expected and not version.startswith(expected + "."):
+            raise ValueError(f"Expected pylibseekdb {expected}, got {version}")
+        cursor = conn.cursor()
+        stack.callback(cursor.close)
+        cursor.execute("SET SESSION time_zone = '+00:00'")
+        yield conn, cursor, version
 
 
 def _query_all(cursor: Any, sql: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
@@ -178,13 +194,18 @@ def _list_databases(cursor: Any) -> set[str]:
 
 def _table_columns(cursor: Any, db_name: str, table: str) -> list[str]:
     rows = _query_all(cursor, f"SHOW COLUMNS FROM {quote_ident(db_name)}.{quote_ident(table)}")
+    for row in rows:
+        if len(row) >= 6 and re.search(r"\b(?:STORED|VIRTUAL) GENERATED\b", str(row[5]), re.I):
+            raise ValueError(f"Unsupported generated column in {db_name}.{table}")
     return [str(row[0]) for row in rows]
 
 
 def _list_tables(cursor: Any, db_name: str) -> list[str]:
     cursor.execute(f"USE {quote_ident(db_name)}")
     rows = _query_all(cursor, "SHOW FULL TABLES")
-    return sorted(str(row[0]) for row in rows if len(row) < 2 or str(row[1]).upper() == "BASE TABLE")
+    if any(len(row) < 2 or str(row[1]).upper() != "BASE TABLE" for row in rows):
+        raise ValueError(f"Cannot migrate a non-table object in {db_name}")
+    return sorted(str(row[0]) for row in rows)
 
 
 def export_databases(
@@ -198,14 +219,7 @@ def export_databases(
 ) -> dict[str, Any]:
     started = time.monotonic()
     export_dir.mkdir(parents=True, exist_ok=True)
-    _, conn, pkg_version = opener(data_dir)
-    if expected_version_prefix and not pkg_version.startswith(expected_version_prefix):
-        raise ValueError(
-            f"Source pylibseekdb version {pkg_version!r} does not match expected prefix "
-            f"{expected_version_prefix!r}"
-        )
-    cursor = conn.cursor()
-    try:
+    with _session(opener, data_dir, expected_version_prefix) as (conn, cursor, pkg_version):
         srv_version = _server_version(cursor)
         existing_dbs = _list_databases(cursor)
         manifest_dbs: dict[str, Any] = {}
@@ -254,10 +268,6 @@ def export_databases(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         return manifest
-    finally:
-        cursor.close()
-        if hasattr(conn, "close"):
-            conn.close()
 
 
 def _verify_loaded_databases(
@@ -321,16 +331,10 @@ def import_databases(
     if manifest.get("format_version") != MIGRATION_FORMAT_VERSION:
         raise ValueError(f"Unsupported export format version: {manifest.get('format_version')}")
 
-    _, conn, pkg_version = opener(target_dir)
-    if expected_version_prefix and not pkg_version.startswith(expected_version_prefix):
-        raise ValueError(
-            f"Target pylibseekdb version {pkg_version!r} does not match expected prefix "
-            f"{expected_version_prefix!r}"
-        )
-    cursor = conn.cursor()
-    loaded_tables = 0
-    try:
+    with _session(opener, target_dir, expected_version_prefix) as (conn, cursor, pkg_version):
+        loaded_tables = 0
         srv_version = _server_version(cursor)
+        cursor.execute("SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO')")
         cursor.execute("SET FOREIGN_KEY_CHECKS = 0")
         for db_name, db_spec in manifest["databases"].items():
             cursor.execute(
@@ -378,10 +382,6 @@ def import_databases(
             "databases": verified,
             "elapsed_seconds": round(time.monotonic() - started, 3),
         }
-    finally:
-        cursor.close()
-        if hasattr(conn, "close"):
-            conn.close()
 
 
 def verify_databases(
@@ -391,9 +391,7 @@ def verify_databases(
     opener: Callable[[Path], tuple[Any, Any, str]] = _default_open_seekdb,
 ) -> dict[str, Any]:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    _, conn, pkg_version = opener(target_dir)
-    cursor = conn.cursor()
-    try:
+    with _session(opener, target_dir) as (conn, cursor, pkg_version):
         srv_version = _server_version(cursor)
         verified = _verify_loaded_databases(cursor, manifest)
         return {
@@ -401,10 +399,6 @@ def verify_databases(
             "server_version": srv_version,
             "databases": verified,
         }
-    finally:
-        cursor.close()
-        if hasattr(conn, "close"):
-            conn.close()
 
 
 def _write_receipt(path: Path | None, payload: dict[str, Any]) -> None:
