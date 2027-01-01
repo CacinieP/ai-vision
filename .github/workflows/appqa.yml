@@ -1,0 +1,226 @@
+name: Personal Edition application migration rehearsal (786)
+on:
+  push:
+    branches: [qa/ob-786-app]
+
+permissions:
+  contents: read
+
+jobs:
+  app-migration:
+    if: github.repository == 'CacinieP/ai-vision' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [v0.8.0, v0.7.1]
+    env:
+      SOURCE_TAG: ${{ matrix.source }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 4742ebee074c7b0905c7e09df7df2d447aeb4b19
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Exercise a verified historical app and a local-only test image
+        working-directory: deploy/all-in-one
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = 4742ebee074c7b0905c7e09df7df2d447aeb4b19
+          git log -1 --format='PR source %H'
+          python -u - <<'PY'
+          import contextlib, json, os, re, runpy, secrets, shutil, subprocess, sys, tempfile, traceback
+          from pathlib import Path
+          import build
+          import upgrade_smoke as smoke
+
+          # This is a test-only derivative of the published application.
+          # Never create or modify a release/acceptance manifest or upload anything.
+          repo = Path.cwd()
+          platform = "linux/amd64"
+          source = os.environ["SOURCE_TAG"]
+          base = "v0.8.1"
+          sums = "c92054c283530afe7aa39e5a02eb2b4d8f152e4f6e5621b55dee0092a21589df"
+          name = "aiv-test786-" + secrets.token_hex(7)
+          target_ref = "localhost/" + name + ":qa"
+          api = runpy.run_path(str(smoke.INSTALLER))
+          stage = "initialization"
+
+          # A private descriptor only ever receives the fixed diagnostic labels and counts below.
+          public = os.fdopen(os.dup(1), "w", buffering=1)
+          def report(*args):
+              print(*args, file=public, flush=True)
+
+          def mark(msg):
+              global stage
+              stage = msg
+              report(msg)
+
+          def docker(*args):
+              return subprocess.check_output(["docker", *args], text=True, timeout=420, stderr=subprocess.DEVNULL).strip()
+
+          def summary(suffix):
+              lines = docker("logs", name + suffix).splitlines()
+              return next(json.loads(line) for line in reversed(lines) if line.startswith("{"))
+
+          def verified_release(folder, tag):
+              folder.mkdir()
+              if tag == base:
+                  api["download"](folder, tag, "SHA256SUMS")
+                  api["verify_file"](folder / "SHA256SUMS", sums)
+                  for asset in ("release-manifest.json", smoke.INSTALLER.name, *api["ASSETS"][platform]):
+                      api["download"](folder, tag, asset)
+                      api["verify_file"](folder / asset, api["sum_for"](folder, asset))
+              else:
+                  smoke.fetch_source(folder, tag, "amd64")
+              manifest, _ = smoke.artifact(folder, "amd64", folder / smoke.INSTALLER.name)
+              assert manifest["release_tag"] == tag and manifest["platform"] == platform
+              api["verify_client_archive"](folder, manifest)
+              api["image_archive"](folder, manifest, None, "gzip", False)
+              print("Published input", tag, manifest["image_id"], manifest["archive_sha256"])
+              return manifest
+
+          def derive(work):
+              folder = work / "base"
+              release = verified_release(folder, base)
+              docker("image", "load", "-i", str(folder / release["archive"]))
+              parent = api["verified_image"](release, timeout=180)
+              api["check_migration_image"](parent, platform, api["SOURCE_ENGINE"])
+              alias = "localhost/" + name + ":verified-parent"
+              docker("tag", parent, alias)
+              ctx = work / "context"
+              ctx.mkdir()
+              wheel, = (w for w in build.WHEELS if w.startswith("pylibseekdb-"))
+              digest = build.WHEELS[wheel]
+              assert digest == "8725a0ebb139a89c184340c84f79f210c9a7c4b32e4daa676129a42ee8b09335"
+              req = work / "requirements.txt"
+              req.write_text(f"pylibseekdb=={api['TARGET_ENGINE']} --hash=sha256:{digest}\n")
+              subprocess.run([sys.executable, "-m", "pip", "download", "--require-hashes",
+                              "--no-deps", "--only-binary=:all:", "-d", str(ctx), "-r", str(req)], check=True)
+              api["verify_file"](ctx / wheel, digest)
+              helper = ctx / "seekdb_migrate.py"
+              shutil.copyfile(repo / helper.name, helper)
+              helper.chmod(0o444)
+              (ctx / "Dockerfile").write_text(f"""FROM {alias}
+          LABEL io.aivision.qa="disposable-786-application-rehearsal"
+          COPY {wheel} /tmp/
+          RUN python3 -m pip install --disable-pip-version-check --no-index --no-deps --no-cache-dir --force-reinstall /tmp/{wheel} && rm /tmp/{wheel}
+          COPY seekdb_migrate.py /opt/seekdb_migrate.py
+          """)
+              subprocess.run(["docker", "build", "--network=none", "--pull=false", "-t", target_ref, str(ctx)], check=True)
+              image = docker("image", "inspect", "--format", "{{.Id}}", target_ref)
+              assert image != parent
+              check = docker("run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "sha256sum",
+                             image, "/opt/seekdb_migrate.py")
+              assert check.split()[0] == api["file_sha256"](helper)
+              api["check_migration_image"](image, platform, api["TARGET_ENGINE"])
+              print("Local-only QA image", image, "engine", api["TARGET_ENGINE"], "helper SHA256", check.split()[0])
+              return image
+
+          def verify_transfer():
+              ex, im = summary("-upgrade-export"), summary("-upgrade-import")
+              assert ex["package_version"] == im["source_package_version"] == api["SOURCE_ENGINE"]
+              assert im["target_package_version"] == api["TARGET_ENGINE"]
+              assert set(ex["databases"]) == set(im["databases"]) == {"aivision", "signoz", "agentlens"}
+              for db, entry in ex["databases"].items():
+                  before, after = entry["tables"], im["databases"][db]
+                  assert before and set(before) == set(after)
+                  for table, meta in before.items():
+                      for key in ("row_count", "row_sha256"):
+                          assert meta[key] == after[table][key]
+                  report(db, "verified tables", len(before), "rows", sum(t["row_count"] for t in before.values()))
+
+          def test(work):
+              smoke.ensure_native("amd64")
+              mark("Verify official source " + source)
+              folder = work / "source"
+              manifest = verified_release(folder, source)
+              mark("Verify official 0.8.1 application and derive test image locally")
+              target = derive(work)
+              with open(os.devnull, "w") as sink:
+                  os.dup2(sink.fileno(), 1)
+                  os.dup2(sink.fileno(), 2)
+              web, otlp = smoke.two_free_ports()
+              mark("Install historical application on loopback")
+              environment = {k: v for k, v in os.environ.items() if k not in api["TELEMETRY_ENV"]}
+              smoke.install([sys.executable, str(folder / smoke.INSTALLER.name)], folder, name,
+                            "--web-port", str(web), "--otlp-port", str(otlp), env={**environment, **smoke.TELEMETRY})
+              original = smoke.verify_running(name, manifest, web, otlp)
+              info = api["container_info"](name)
+              assert api["check_source"](name, info, platform) == source
+              options = api["source_options"](info)
+              expected = smoke.TELEMETRY if source == "v0.8.0" else {}
+              smoke.verify_telemetry(original, expected)
+              api["check_migration_image"](info["Image"], platform, api["SOURCE_ENGINE"])
+              settings = smoke.settings_checksum(original)
+              mark("Register synthetic account, keep credentials in memory and read authenticated Trace")
+              data = smoke.PersonalData(name, web, otlp)
+              data.read()
+              mark("Check exclusive source volume and space, stop original and migrate working copy")
+              api["require_exclusive_volume"](name, original)
+              api["check_space"](original)
+              docker("rename", original, name + "-upgrading")
+              api["clean_stop"](original)
+              api["require_exclusive_volume"](name, original)
+              staged = api["migrate_copy"](name, original, target, platform, options, 600, source_image=info["Image"])
+              verify_transfer()
+              volume = api["upgraded_volume"](name)
+              assert api["upgrade_origin"](name) == original
+              docker("container", "rm", staged, *(name + s for s in api["TRANSFER_HELPERS"]))
+              api["remove_upgrade_volumes"](name, original, api["scratch_volumes"](name))
+              docker("network", "rm", name + "-upgrade-network")
+              docker("rename", original, name + "-before-upgrade")
+              for cycle in ("first start", "container recreation"):
+                  mark("Local test image " + cycle + ": verify account, settings, agent, pricing, diagnosis and traces")
+                  api["check_ports"](web, otlp)
+                  assert api["instance_volume"](name) == volume and api["upgrade_origin"](name) == original
+                  live = api["launch"](name, target, platform, volume, name + "-network", *options, original=original)
+                  api["wait_healthy"](live, name, 600)
+                  state = api["container_info"](name)
+                  assert state["Image"] == target and state["Id"] == live and api["source_options"](state) == options
+                  assert {m["Destination"]: m.get("Name") for m in state["Mounts"]} == {"/data": volume}
+                  assert smoke.settings_checksum(live) == settings
+                  smoke.verify_telemetry(live, expected)
+                  data.ingest(data.read())
+                  data.read()
+                  report("Verified distinct authenticated traces with the original SpaceKey", len(data.traces))
+                  smoke.stop_container(live)
+                  docker("container", "rm", live)
+              assert len(data.traces) == 3
+              assert smoke.inspect("container", original, ".State.Running") is False
+              assert smoke.inspect("volume", volume, ".Labels").get(smoke.OWNER) == name
+              docker("container", "rm", original)
+              docker("volume", "rm", volume)
+              smoke.cleanup(name)
+              mark("PASS: historical app to local QA derivative. No release qualification or publication.")
+
+          try:
+              with tempfile.TemporaryDirectory() as td:
+                  # Never forward installer, SQL, application or Docker runtime diagnostics to public logs.
+                  # Only fixed progress and aggregate checks above are emitted after fixture creation.
+                  test(Path(td))
+          except Exception as exc:
+              where = traceback.extract_tb(exc.__traceback__)[-5:]
+              report("FAIL", stage, type(exc).__name__, [(Path(f.filename).name, f.lineno) for f in where])
+              for suffix in ("-upgrade-copy", "-upgrade-prepare", "-upgrade-export", "-upgrade-import", "-upgrade-check"):
+                  with contextlib.suppress(Exception):
+                      report(suffix, smoke.inspect("container", name + suffix, ".State.ExitCode"))
+                  if suffix in ("-upgrade-export", "-upgrade-import"):
+                      with contextlib.suppress(Exception):
+                          log = subprocess.run(["docker", "logs", "--tail", "80", name + suffix], stdout=subprocess.PIPE,
+                                               stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=8).stdout
+                          for line in log.splitlines():
+                              error = re.search(r"\b(SeekdbError|ValueError|RuntimeError|UnicodeDecodeError|TypeError|OSError):", line)
+                              if error:
+                                  code = re.search(r"\b([0-9]{3,5})\b", line)
+                                  report(suffix, error[1], int(code[1]) if code else None)
+              raise SystemExit(1) from None
+          PY
