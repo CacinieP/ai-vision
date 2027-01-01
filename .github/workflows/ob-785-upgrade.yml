@@ -1,0 +1,371 @@
+name: AI Vision PR 785 isolated CE upgrade
+
+on:
+  push:
+    branches: [verification/ob-785-upgrade]
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    name: Stable Docker upgrade on temporary OceanBase CE
+    if: >-
+      github.repository == 'CacinieP/ai-vision' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/verification/ob-785-upgrade'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PR_HEAD: dd995db262f078ddc8f704e51ed2523dc1ad80e5
+      DOCKER_DEFAULT_PLATFORM: linux/amd64
+      DOCKER_HOST: unix:///var/run/docker.sock
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.PR_HEAD }}
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: aivision-cli/go.mod
+          cache: false
+      - name: Check disposable runner and build the submitted upgrade command
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          test "$(uname -sm)" = "Linux x86_64"
+          test "$(id -u)" != 0
+          test -z "${DOCKER_CONTEXT:-}"
+          test -z "$(docker ps -aq)"
+          docker version --format '{{.Server.Os}}/{{.Server.Arch}} Docker {{.Server.Version}}'
+          df -h /var/lib/docker
+          git rev-parse HEAD
+          go version
+          python3 --version
+          mkdir -m 700 "$RUNNER_TEMP/ob785"
+          (cd aivision-cli && go build -mod=vendor -trimpath -o "$RUNNER_TEMP/ob785/pr-aiv" .)
+      - name: Check publisher kits, retained data, interruption and retry
+        id: drill
+        run: |
+          set -euo pipefail
+          umask 077
+          PYTHONPATH="$PWD/deploy/tests" python3 -B -u - <<'PY'
+          import base64, hashlib, json, os, re, shutil, sys, uuid
+          from pathlib import Path
+          from seekdb_deploy_smoke import (
+              COMPONENTS, CONTAINER_VARS, IMAGE_VARS, Smoke, TraceCanary,
+              database_config, deployment_values, handle_termination,
+          )
+
+          assert __debug__ and os.geteuid() != 0
+          handle_termination()
+          root = Path(os.environ["RUNNER_TEMP"]) / "ob785"
+          driver = str(root / "pr-aiv")
+          namespace = "qa785-" + uuid.uuid4().hex[:12]
+          logs = root / "private"
+          logs.mkdir(mode=0o700)
+          db, volumes = database_config("oceanbase", namespace)
+          values = deployment_values(namespace, "oceanbase", db)
+          values.update(OB_MEMORY_LIMIT="6G", OB_DATAFILE_SIZE="2G", OB_LOG_DISK_SIZE="4G",
+                        IMAGE_PULL="never")
+          smoke = Smoke(logs, root, values)
+          # Use only an anonymous registry configuration and disposable local state.
+          home = root / "home"
+          home.mkdir()
+          smoke.env = {
+              "PATH": os.environ["PATH"], "HOME": str(home),
+              "DOCKER_CONFIG": str(home / ".docker"),
+              "DOCKER_HOST": "unix:///var/run/docker.sock", "DOCKER_DEFAULT_PLATFORM": "linux/amd64",
+              "NO_COLOR": "1", "NO_PROXY": "127.0.0.1,localhost", "LANG": "C.UTF-8",
+          }
+          run = smoke.run
+          manifest_key = "AIVISION_RELEASE_MANIFEST_BASE64"
+          image_keys = list(IMAGE_VARS.values())
+          selectors = ["--namespace", namespace, "--workdir", str(root / "work")]
+          state = root / "work" / namespace / "state"
+          bin_dir = root / "installed"
+          bin_dir.mkdir()
+          installed = str(bin_dir / "aiv")
+          smoke.env["PATH"] = str(bin_dir) + ":" + smoke.env["PATH"]
+          names = [values[k] for k in CONTAINER_VARS]
+          net = values["DOCKER_NETWORK"]
+          managed = {"container": names + [values["OB_CONTAINER"] + "-initialize"],
+                     "volume": volumes, "network": [net, values["OB_CONTAINER"] + "-initialize-net"]}
+          phase = "setup"
+
+          def local_only(event, args):
+              if event == "socket.connect" and isinstance(args[1], tuple) and args[1][0] != "127.0.0.1":
+                  raise RuntimeError("HTTP clients are restricted to the temporary instance")
+          sys.addaudithook(local_only)
+
+          def read(path):
+              return json.loads(path.read_text())
+
+          def sha(path):
+              return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+          def require(ok, reason):
+              if not ok:
+                  raise RuntimeError(reason)
+
+          def prepare(version):
+              kit = root / ("v" + version)
+              # Native prepare checks SHA256SUMS for the publisher's manifest, CE vars and
+              # archive before extracting the CLI. It checks the CLI version and image pins.
+              result = run("prepare-v" + version, [driver, "release", "prepare", "--database", "ce",
+                           "--version", "v" + version, "--output", str(kit)], timeout=960, check=False)
+              if result.returncode:
+                  if "download SHA256SUMS: HTTP 404" in result.stdout:
+                      print("Unavailable public SHA256SUMS for v" + version)
+                      return None
+                  for reason in ("SHA-256 mismatch", "HTTP 403", "HTTP 429", "HTTP 404", "timed out",
+                                 "unexpected download host", "release manifest does not identify"):
+                      if reason in result.stdout:
+                          print("Release preparation refused:", reason)
+                  raise RuntimeError("publisher verification failed")
+              manifest = read(kit / "release-manifest.json")
+              assert (manifest["source_repository"], manifest["channel"], manifest["release_tag"],
+                      manifest["product_version"]) == ("antgroup/ai-vision", "stable", "v" + version, version)
+              public = {}
+              for line in (kit / "release-images.vars.yaml").read_text().splitlines():
+                  if line.strip() and not line.lstrip().startswith("#"):
+                      key, _, raw = line.partition(":")
+                      assert key not in public
+                      public[key] = json.loads(raw)
+              assert set(public) == {*image_keys, manifest_key, "OB_IMAGE", "OB_BACKEND"}
+              assert public["OB_BACKEND"] == "oceanbase"
+              assert public["OB_IMAGE"] == manifest["databases"]["oceanbase"]
+              assert re.fullmatch(r"oceanbase/oceanbase-ce@sha256:[0-9a-f]{64}", public["OB_IMAGE"])
+              assert json.loads(base64.b64decode(public[manifest_key], validate=True)) == manifest
+              assert sorted(public[key] for key in image_keys) == sorted(manifest["images"].values())
+              overlay = {key: public[key] for key in image_keys + [manifest_key]}
+              assert sorted((kit / "upgrade.vars.yaml").read_text().splitlines()) == sorted(
+                  f"{key}: {value}" for key, value in overlay.items())
+              assert run("cli-v" + version, [str(kit / "aiv"), "--version"]).stdout.strip() == "aiv " + version
+              print("Verified stable CE kit", version, "publisher manifest", sha(kit / "release-manifest.json"),
+                    "CLI", sha(kit / "aiv"))
+              return kit, public
+
+          def pull(label, pins):
+              for key in pins:
+                  run(label + "-" + key, ["docker", "pull", "--platform", "linux/amd64", pins[key]], timeout=600)
+
+          def snapshot(label):
+              fields = "{{.Id}} {{.Image}} {{.State.StartedAt}} {{.State.Running}} {{json .NetworkSettings.Ports}}"
+              lines = run(label, ["docker", "inspect", "--format", fields, *names]).stdout.splitlines()
+              assert len(lines) == 6
+              result = {}
+              for role, row in zip(COMPONENTS, lines):
+                  cid, image, started, running, encoded = row.split(" ", 4)
+                  assert running == "true"
+                  ports = json.loads(encoded)
+                  for entries in ports.values():
+                      for binding in entries or []:
+                          assert binding["HostIp"] == "127.0.0.1"
+                  result[role] = (cid, image, started, ports)
+              print(label, {role: row[2] for role, row in result.items()})
+              return result
+
+          def evidence(label, binary, trace):
+              smoke.healthy([binary, "status", *selectors], label + "-health")
+              images = smoke.images(label + "-images", require_pinned=True)
+              print(label, "running linux/amd64 image IDs", images["platforms"])
+              version = trace.version()
+              print(label, "installed release + responding backend", version["product_version"])
+              return smoke.database_identity(label)
+
+          def tracked():
+              files = ("vars.json", "meta.json", "upgrade-state.json", "original-vars.json")
+              return {name: (sha(state / name), (state / name).stat().st_mtime_ns)
+                      for name in files if (state / name).exists()}
+
+          def report(result):
+              # Cast may print its own progress before the final CLI report.
+              found = list(re.finditer(r'\{\s*"instance"\s*:', result.stdout))
+              assert len(found) == 1
+              return json.JSONDecoder().raw_decode(result.stdout[found[0].start():])[0]
+
+          def upgrade(before, after):
+              global phase
+              baseline, old = before
+              values.update(old)
+              original = str(baseline / "aiv")
+              shutil.copy2(original, installed)
+              phase = "baseline pinned images"
+              pull("source", {key: old[key] for key in ["OB_IMAGE"] + image_keys})
+              for kind, targets in managed.items():
+                  for name in targets:
+                      result = run("absent-" + name, ["docker", kind, "inspect", name], check=False)
+                      assert result.returncode and re.search("no such|not found", result.stdout, re.I)
+              source_env = {"AIV_VAR_" + k: v for k, v in values.items()}
+              try:
+                  phase = "local CE cast"
+                  run("create-network", ["docker", "network", "create", "--label", "aivision.deploy-smoke=" + namespace,
+                       "--opt", "com.docker.network.bridge.host_binding_ipv4=127.0.0.1",
+                       "--opt", "com.docker.network.bridge.enable_ip_masquerade=false", net])
+                  for path in ("logs/be-runtime", "logs/agentlens", "state/signoz-metastore"):
+                      (root / "work" / namespace / path).mkdir(parents=True, exist_ok=True)
+                  smoke.env.update(source_env)
+                  run("cast-stable", [installed, "cast", *selectors, "--var", "OB_BACKEND=oceanbase"], timeout=1200)
+                  for key in source_env:
+                      del smoke.env[key]
+                  phase = "initial application and synthetic trace"
+                  trace = TraceCanary(smoke, namespace)
+                  identity = evidence("initial", installed, trace)
+                  trace.ingest()
+                  user = trace.management("/api/v1/auth/me")["user"]["user_uuid"]
+                  assert user
+                  old_trace = trace.read()
+                  print("Synthetic local account and initial trace readback HTTP", old_trace["http_status"])
+                  original_state = read(state / "vars.json")
+                  assert original_state["OB_IMAGE"] == old["OB_IMAGE"]
+                  assert original_state["BIND_ADDR"] == "127.0.0.1"
+                  live = snapshot("initial-starts")
+                  baseline_files = tracked()
+                  def unchanged(label):
+                      assert snapshot(label) == live and tracked() == baseline_files
+                      assert sha(installed) == sha(original)
+
+                  if after is None:
+                      phase = "baseline only, no stable target kit available"
+                      print("No stable target kit. Attempting only a read-only v0.7.1 preflight.")
+                      same = report(run("source-preflight", [driver, "upgrade", "--from-dir", str(baseline),
+                                    *selectors, "--cli-target", installed, "--endpoint", trace.origin, "--dry-run", "--json"]))
+                      assert same["currentVersion"] == same["targetVersion"] == "0.7.1"
+                      assert same["dryRun"] and not same["changed"]
+                      unchanged("unchanged-baseline")
+                      print("Baseline-only preflight passed. No upgrade executed.")
+                      raise RuntimeError("No official target kit available")
+                  target, new = after
+                  target_version = read(target / "release-manifest.json")["product_version"]
+                  # A target publisher's CE default is not a request to replace the existing DB.
+                  print("Retaining the original CE image and named volumes:", old["OB_IMAGE"])
+                  args = [driver, "upgrade", "--from-dir", str(target), *selectors, "--cli-target", installed,
+                          "--endpoint", trace.origin, "--json"]
+                  phase = "negative preflight"
+                  bad = run("wrong-version", [*args, "--dry-run", "--version", "v0.7.1"], check=False)
+                  assert bad.returncode != 0 and "does not match requested" in bad.stdout
+                  unchanged("rejected-incompatible")
+                  missing = run("before-target-pull", [*args, "--dry-run"], check=False)
+                  if missing.returncode:
+                      if "version response omitted version field" in missing.stdout:
+                          print("Version endpoint answered but the CLI did not recognize the product version")
+                      assert "target image missing locally" in missing.stdout
+                      unchanged("rejected-missing-images")
+                  else:
+                      raise AssertionError("could not reproduce missing-image preflight")
+                  phase = "target pinned images and preflight"
+                  pull("target", {key: new[key] for key in image_keys})
+                  dry = report(run("read-only", [*args, "--dry-run"]))
+                  assert dry["instance"] == str(state.parent) and dry["dryRun"] and not dry["changed"]
+                  assert dry["currentVersion"] == "0.7.1" and dry["targetVersion"] == target_version
+                  assert set(dry["services"].values()) == {new[key] for key in image_keys}
+                  unchanged("read-only-starts")
+                  print("Dry run", dry["currentVersion"], "->", dry["targetVersion"], "left deployment unchanged")
+                  phase = "service upgrade and CLI-only interruption"
+                  bin_dir.chmod(0o500)
+                  try:
+                      assert not os.access(bin_dir, os.W_OK)
+                      interrupted = run("interrupt-install", args, timeout=1200, check=False)
+                  finally:
+                      bin_dir.chmod(0o700)
+                  assert interrupted.returncode and "replace permanent host CLI" in interrupted.stdout
+                  assert "must exist and be writable" in interrupted.stdout
+                  assert read(state / "upgrade-state.json")["stage"] == "cli_replace"
+                  assert sha(installed) == sha(original)
+                  phase = "verify upgraded services and private state"
+                  expected = {**original_state, **{k:new[k] for k in image_keys + [manifest_key]}}
+                  assert read(state / "vars.json") == expected
+                  assert read(state / "original-vars.json") == original_state
+                  assert (state / "vars.json").stat().st_mode & 0o077 == 0
+                  values.update({key: new[key] for key in image_keys + [manifest_key]})
+                  assert evidence("interrupted", str(target / "aiv"), trace) == identity
+                  post = snapshot("interrupted-starts")
+                  assert all(post[k][3] == live[k][3] for k in live)
+                  assert post["database"][1] == live["database"][1]
+                  print("CLI replacement alone failed. Private vars, CE image, persistent volumes and ports matched")
+                  phase = "CLI-only retry"
+                  retry = report(run("retry", args, timeout=300))
+                  assert retry["resumedStage"] == "cli_replace" and "skipped restart" in retry["serviceOutcome"]
+                  assert read(state / "upgrade-state.json")["stage"] == "completed"
+                  assert sha(installed) == sha(target / "aiv")
+                  run("verify-installed", ["sh", str(target / "install-prepared-cli.sh"), "--check", installed])
+                  assert snapshot("retry-starts") == post
+                  assert evidence("recovered", installed, trace) == identity
+                  assert read(state / "vars.json") == expected
+                  phase = "fresh login, retained and new trace"
+                  fresh = TraceCanary(smoke, namespace + "-new")
+                  fresh.management("/api/v1/auth/csrf")
+                  fresh.management("/api/v1/auth/login", {"email": namespace + "@example.invalid",
+                                   "password": values["SIGNOZ_USER_ROOT_PASSWORD"]})
+                  assert fresh.management("/api/v1/auth/me")["user"]["user_uuid"] == user
+                  assert trace.read() == old_trace
+                  fresh.ingest_token, fresh.basic = trace.ingest_token, trace.basic
+                  fresh.write_trace()
+                  assert fresh.trace_id != trace.trace_id and fresh.read()["http_status"] == 200
+                  print("Same user signed in again. Retained trace and new trace read back successfully.")
+                  print("All five services retained their IDs and start times on CLI-only retry.")
+              finally:
+                  smoke.env.update(source_env)
+                  cleanup = smoke.cleanup([original, "destroy", *selectors, "--purge", "-y"],
+                                          managed["container"], managed["volume"], managed["network"])
+                  require(not cleanup, "isolated cleanup failed")
+                  print("Removed disposable Docker resources")
+
+          try:
+              phase = "stable v0.7.1 preparation"
+              before = prepare("0.7.1")
+              if not before:
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                      print("base_missing=true", file=out)
+                  raise RuntimeError("required baseline unavailable")
+              phase = "stable target preparation"
+              after = prepare("0.8.1")
+              if after is None:
+                  after = prepare("0.8.0")
+              upgrade(before, after)
+          except Exception as error:
+              # Raw application output, state, temporary credentials and traces stay local.
+              import traceback
+              where = traceback.extract_tb(error.__traceback__)[-1]
+              print("::error::Stopped during", phase, "with", type(error).__name__, "in", where.name, "line", where.lineno)
+              raise SystemExit(1) from None
+          print("PASS: two verified stable CE releases, PR upgrade driver and CLI-only recovery")
+          PY
+      - name: Run a limited native database check if the baseline is unpublished
+        if: failure() && steps.drill.outputs.base_missing == 'true'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/ob785/venv"
+          "$RUNNER_TEMP/ob785/venv/bin/python" -m pip install --no-cache-dir --disable-pip-version-check mysql-connector-python==9.6.0
+          export PYTHONPATH="$PWD/ai-vision/agent-plugins/tests/diagnostics_e2e"
+          "$RUNNER_TEMP/ob785/venv/bin/python" -B -u - <<'PY'
+          from docker_database import OwnedDatabase
+          print("Limited check only. No application upgrade ran.")
+          image = "oceanbase/oceanbase-ce@sha256:eaa2c3b3513fa21e4a658f197c1deb93c9d6b6eb742cfa5ef0f085f82b9cec54"
+          with OwnedDatabase("oceanbase", image) as database:
+              assert database.transaction(database.create_empty())
+          assert database.cleanup["container_removed"]
+          print("Disposable OceanBase CE transaction and rollback passed.")
+          PY
+
+  go-cli:
+    if: github.repository == 'CacinieP/ai-vision' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: dd995db262f078ddc8f704e51ed2523dc1ad80e5
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: aivision-cli/go.mod
+          cache: false
+      - name: Run full CLI tests including loopback and version parsing
+        working-directory: aivision-cli
+        run: |
+          git rev-parse HEAD
+          go test -count=1 ./...
+          go vet ./...
