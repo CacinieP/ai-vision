@@ -274,3 +274,42 @@ test("interrupted tool failures retain totals without flagging a consecutive run
   expect(requests().some(({ path }) => path.endsWith("/ask"))).toBe(false)
   expect(fixture.unexpected).toEqual([])
 })
+
+for (const boundary of ["unknown service", "unknown end"] as const) {
+  test(`indeterminate ${boundary} retains totals without claiming a failure run`, async ({
+    page,
+  }, info) => {
+    const makeCall = (ref: number, duration: number | null): OTelSpan => ({
+      ...tool(ref, duration, "ERROR"),
+      name: "tool.alpha",
+      attributes: {
+        "gen_ai.span.kind": "TOOL",
+        "gen_ai.tool.name": "tool.alpha",
+      },
+      ...(boundary === "unknown service"
+        ? {}
+        : { resource: { "service.name": "svc-agent" } }),
+    })
+    const calls = [
+      makeCall(1, boundary === "unknown end" ? null : 50),
+      makeCall(2, 50),
+    ]
+    const { panel, requests, fixture } = await openAssistant(page, calls)
+    const input = panel.locator("textarea")
+    await input.fill("Compare failures by tool")
+    await input.press("Enter")
+    const alphaGroup = panel
+      .getByTestId("assistant-group-row")
+      .filter({ hasText: "tool.alpha" })
+    await expect(alphaGroup).toContainText("2/2")
+    await page.screenshot({
+      path: info.outputPath("boundary.png"),
+      animations: "disabled",
+    })
+    await expect(
+      panel.getByTestId("assistant-consecutive-failures")
+    ).toHaveCount(0, { timeout: 1500 })
+    expect(requests().some(({ path }) => path.endsWith("/ask"))).toBe(false)
+    expect(fixture.unexpected).toEqual([])
+  })
+}

@@ -198,7 +198,7 @@ function rowEndNs(row: EvidenceRow, start: bigint | null): bigint | null {
   return null
 }
 
-const redactedToolLabel = /^(unknown|undefined|null|filtered|redacted)$/i
+const redactedIdentityLabel = /^(unknown|undefined|null|filtered|redacted)$/i
 
 /**
  * Identify uninterrupted runs of >= 2 explicit tool failures sharing the same
@@ -228,8 +228,10 @@ export function detectConsecutiveToolFailures(
     const start = rowStartNs(row)
     const end = rowEndNs(row, start)
     const rawTool = (row.tool ?? row.name).trim()
-    const tool = rawTool && !redactedToolLabel.test(rawTool) ? rawTool : ""
-    const service = row.service?.trim() ?? ""
+    const tool = rawTool && !redactedIdentityLabel.test(rawTool) ? rawTool : ""
+    const rawService = row.service?.trim() ?? ""
+    const service =
+      rawService && !redactedIdentityLabel.test(rawService) ? rawService : ""
     const key = row.parentId ?? null
     let bucket = byParent.get(key)
     if (!bucket) {
@@ -243,7 +245,7 @@ export function detectConsecutiveToolFailures(
       status: row.status,
       start,
       end,
-      ambiguous: start === null,
+      ambiguous: start === null || end === null,
     })
   }
   const runs: ConsecutiveToolFailureRun[] = []
@@ -256,8 +258,13 @@ export function detectConsecutiveToolFailures(
     )
     let maxEnd: bigint | null = null
     let maxEndIdx = -1
+    let unknownEndSeen = false
     for (let i = 0; i < timed.length; i++) {
       const curr = timed[i]
+      // An earlier call with unknown end might still overlap any later call.
+      // Do not discard a proven sequence that completed before it started.
+      if (unknownEndSeen) curr.ambiguous = true
+      if (curr.end === null) unknownEndSeen = true
       if (i > 0 && timed[i - 1].start === curr.start) {
         timed[i - 1].ambiguous = true
         curr.ambiguous = true
@@ -274,7 +281,12 @@ export function detectConsecutiveToolFailures(
     let i = 0
     while (i < timed.length) {
       const first = timed[i]
-      if (first.ambiguous || !first.tool || first.status !== "error") {
+      if (
+        first.ambiguous ||
+        !first.tool ||
+        !first.service ||
+        first.status !== "error"
+      ) {
         i++
         continue
       }
