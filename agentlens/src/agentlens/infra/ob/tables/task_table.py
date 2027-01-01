@@ -478,7 +478,8 @@ class TaskTable:
 
     def cas_request_cancel(self, uuid: str) -> tuple[str, Task | None]:
         """Idempotently cancel pending/dispatched or request stop for running tasks."""
-        now = datetime.now()
+        # Match DATETIME precision so the first response and a later read agree.
+        now = datetime.now().replace(microsecond=0)
         row = self.s.scalar(
             select(TaskModel)
             .where(TaskModel.uuid == uuid)
@@ -491,7 +492,7 @@ class TaskTable:
             row.status = TaskStatus.CANCELED.value
             row.cancel_requested_at = row.cancel_requested_at or now
             row.finished_at = now
-            row.stats = None
+            # Preserve existing state just as cas_cancel does for queued tasks.
             row.gmt_modified = now
             ts = now.isoformat(timespec="seconds")
             row.msg = f"{row.msg}\n[{ts}] canceled" if row.msg else f"[{ts}] canceled"
